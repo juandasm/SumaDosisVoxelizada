@@ -804,6 +804,136 @@ def extract_patient_metadata(rtplan_paths):
     return result
 
 
+def dicom_patient_id(path):
+    """PatientID de un archivo DICOM ("" si no se puede leer)."""
+    try:
+        ds = pydicom.dcmread(path, force=True, stop_before_pixels=True)
+    except Exception:  # noqa: BLE001
+        return ""
+    return str(getattr(ds, "PatientID", "") or "").strip()
+
+
+def series_patient_id(folder, info):
+    """PatientID de una serie CT (leído de su primer corte)."""
+    try:
+        names = sitk.ImageSeriesReader.GetGDCMSeriesFileNames(folder, info.series_uid)
+    except Exception:  # noqa: BLE001
+        return ""
+    return dicom_patient_id(names[0]) if names else ""
+
+
+# ---------------------------------------------------------------------------
+# Comprobaciones de los datos antes de sumar (solo avisan, nunca bloquean).
+# ---------------------------------------------------------------------------
+
+_FRACTION_DOSE_TYPES = ("FRACTION", "FRACTION_SESSION", "BEAM_SESSION", "BRACHY_SESSION")
+_MULTI_PLAN_DOSE_TYPES = ("MULTI_PLAN", "PLAN_OVERVIEW")
+
+
+def dose_summation_warnings(records):
+    """Avisos sobre el tipo de dosis (DoseSummationType) de cada plan.
+
+    `records` es una lista de dicts con ``role``, ``uid``, ``file`` y
+    ``summation_type``. Se agrupan por plan porque el programa suma todos los
+    RTDOSE de un mismo plan: mezclar la dosis del plan completo con la de sus
+    haces, o tener dos dosis completas del mismo plan, la cuenta dos veces.
+    """
+    by_plan = {}
+    for rec in records:
+        key = (rec.get("role", "?"), rec.get("uid", ""))
+        by_plan.setdefault(key, []).append(rec)
+    warnings = []
+    for (role, _uid), recs in by_plan.items():
+        label = f"Plan {role}"
+        types = [r.get("summation_type") or "" for r in recs]
+        files = {t: [r.get("file", "?") for r in recs if (r.get("summation_type") or "") == t]
+                 for t in set(types)}
+        n_plan = types.count("PLAN")
+        if n_plan > 1:
+            warnings.append(
+                f"{label}: hay {n_plan} RTDOSE de tipo PLAN (dosis del plan completo) "
+                f"y se han sumado todos ({', '.join(files['PLAN'])}). Si son la misma "
+                "dosis exportada dos veces, se está contando el doble."
+            )
+        if n_plan >= 1 and "BEAM" in types:
+            warnings.append(
+                f"{label}: se han sumado la dosis del plan completo (PLAN) y "
+                f"{types.count('BEAM')} dosis por haz (BEAM). La dosis de los haces "
+                "ya está incluida en la del plan: posible dosis contada dos veces."
+            )
+        elif "BEAM" in types and len(set(types)) == 1:
+            warnings.append(
+                f"{label}: la dosis se ha formado sumando {types.count('BEAM')} "
+                "dosis por haz (BEAM). Comprueba que están todos los haces del plan."
+            )
+        for t in _FRACTION_DOSE_TYPES:
+            if t in files:
+                warnings.append(
+                    f"{label}: {', '.join(files[t])} es dosis de una sola fracción o "
+                    f"sesión ({t}), no la dosis total del plan."
+                )
+        for t in _MULTI_PLAN_DOSE_TYPES:
+            if t in files:
+                warnings.append(
+                    f"{label}: {', '.join(files[t])} es la suma de varios planes ({t}). "
+                    "Si los planes individuales también están cargados, se cuentan "
+                    "dos veces."
+                )
+        known = {"", "PLAN", "BEAM"} | set(_FRACTION_DOSE_TYPES) | set(_MULTI_PLAN_DOSE_TYPES)
+        for t in sorted(set(types) - known):
+            warnings.append(
+                f"{label}: {', '.join(files[t])} tiene un tipo de dosis poco habitual "
+                f"({t}). Comprueba que es la dosis total del plan."
+            )
+    return warnings
+
+
+def dose_units_warnings(records):
+    """Avisos para RTDOSE cuyas unidades no son Gy ni cGy (p. ej. RELATIVE)."""
+    warnings = []
+    for rec in records:
+        units = (rec.get("units") or "").upper()
+        if units not in ("GY", "CGY"):
+            warnings.append(
+                f"{rec.get('file', '?')} (plan {rec.get('role', '?')}): unidades de "
+                f"dosis '{units or 'sin indicar'}' (no son Gy ni cGy). Se han tratado "
+                "como Gy."
+            )
+    return warnings
+
+
+def patient_id_warnings(sources):
+    """Aviso si los datos cargados no son todos del mismo paciente.
+
+    `sources` es una lista de (descripción, PatientID). Los ID vacíos se
+    ignoran. Devuelve una lista con un aviso o vacía.
+    """
+    by_id = {}
+    for label, pid in sources:
+        if pid:
+            by_id.setdefault(pid, []).append(label)
+    if len(by_id) <= 1:
+        return []
+    parts = [f"ID {pid}: {', '.join(labels)}" for pid, labels in by_id.items()]
+    return [
+        "Los datos cargados no tienen todos el mismo ID de paciente:\n    "
+        + "\n    ".join(parts)
+    ]
+
+
+def missing_fractions_warnings(plan_groups):
+    """Avisos para planes con dosis pero sin número de fracciones (N = 0)."""
+    warnings = []
+    for group in plan_groups:
+        if group.get("images") and int(group.get("n") or 0) <= 0:
+            warnings.append(
+                f"Plan {group.get('role', '?')}: no tiene número de fracciones (N = 0), "
+                "así que no se incluye en la BED/EQD2 (sí en la dosis física). "
+                "Edítalo en la pestaña 'Plan / Fraccionamiento'."
+            )
+    return warnings
+
+
 class DoseVolume:
     """Volumen de dosis 3D de un RTDOSE, en Gy y con geometría física.
 
@@ -819,6 +949,10 @@ class DoseVolume:
         self.path = path
         self.frame_of_reference = str(getattr(ds, "FrameOfReferenceUID", ""))
         self.units = str(getattr(ds, "DoseUnits", "GY")).upper()
+        # Tipo de dosis (PLAN, BEAM, FRACTION...) e identificación del paciente,
+        # para las comprobaciones de los datos antes de sumar.
+        self.summation_type = str(getattr(ds, "DoseSummationType", "") or "").strip().upper()
+        self.patient_id = str(getattr(ds, "PatientID", "") or "").strip()
         scaling = float(getattr(ds, "DoseGridScaling", 1.0))
         raw = sitk.ReadImage(path)
         array = sitk.GetArrayFromImage(raw).astype(np.float32) * scaling

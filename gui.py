@@ -2149,6 +2149,10 @@ class MainWindow(QMainWindow):
         self._bio_running = False    # recálculo en curso
         self._bio_pending = False    # hubo ediciones durante el cálculo (relanzar)
         self._bio_generation = 0     # cambia con cada carga de dosis (descarta resultados viejos)
+        self._load_warnings = []     # avisos sobre los datos cargados (tipo de dosis, paciente...)
+        self._dose_records = []      # datos de cada RTDOSE sumado (para las comprobaciones)
+        self._rtplan_paths = []      # RTPLAN encontrados en las carpetas
+        self._struct_path = None     # RTSTRUCT cargado (o None)
         self._unc_running = False    # cálculo de incertidumbre de registro en curso
         self._unc_generation = 0     # cambia cuando las dosis/datos dejan de valer
         # Configuración de un proyecto cargado (estructuras + restricciones)
@@ -2732,6 +2736,25 @@ class MainWindow(QMainWindow):
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
+        # Avisos de la carga (tipo de dosis, unidades, paciente, ignorados).
+        # Los de "sin fracciones" van en la caja de cada plan, porque cambian
+        # al editar N.
+        load_warnings = list(getattr(self, "_load_warnings", []) or [])
+        if load_warnings:
+            warn_box = QGroupBox("⚠️ Avisos sobre los datos cargados")
+            warn_box.setStyleSheet(
+                "QGroupBox { border: 2px solid #f57c00; border-radius: 4px; "
+                "margin-top: 8px; } QGroupBox::title { color: #e65100; }"
+            )
+            warn_layout = QVBoxLayout(warn_box)
+            for text in load_warnings:
+                lbl = QLabel("• " + text)
+                lbl.setWordWrap(True)
+                lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                lbl.setStyleSheet("color: #e65100;")
+                warn_layout.addWidget(lbl)
+            layout.addWidget(warn_box)
+
         roles = ["primaria"]
         if self._chk_single_ct.isChecked():
             for group in self._plan_groups:
@@ -2786,6 +2809,14 @@ class MainWindow(QMainWindow):
             warning_lbl.setStyleSheet("color: #d32f2f;")
             warning_lbl.hide()
             form.addWidget(warning_lbl, 3, 0, 1, 2)
+            no_n_lbl = QLabel(
+                "⚠️ Sin número de fracciones (N = 0): este plan no entra en la "
+                "BED/EQD2 (sí en la dosis física)."
+            )
+            no_n_lbl.setWordWrap(True)
+            no_n_lbl.setStyleSheet("color: #e65100; font-weight: bold;")
+            no_n_lbl.hide()
+            form.addWidget(no_n_lbl, 4, 0, 1, 2)
 
             if group is None:
                 uid_label.setText("—")
@@ -2803,7 +2834,9 @@ class MainWindow(QMainWindow):
             rx_spin.setValue(float(group.get("prescription") or 0.0))
 
             def update_marks(n_spin=n_spin, rx_spin=rx_spin, warning_lbl=warning_lbl,
-                             orig_n=orig_n, orig_rx=orig_rx):
+                             orig_n=orig_n, orig_rx=orig_rx, no_n_lbl=no_n_lbl,
+                             has_dose=bool(group.get("images"))):
+                no_n_lbl.setVisible(has_dose and n_spin.value() <= 0)
                 n_mod = n_spin.value() != orig_n
                 rx_mod = abs(rx_spin.value() - orig_rx) > 0.005
                 n_spin.setStyleSheet(
@@ -3547,6 +3580,8 @@ class MainWindow(QMainWindow):
             roles = ["primaria"] + [v["name"] for v in self._prev_vols]
             self._structure_panel.set_roles(roles)
             self._load_doses()
+            self._load_warnings = self._compute_load_warnings()
+            self._populate_plan_tab()
             success = True
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "Error al registrar", str(exc))
@@ -3574,6 +3609,16 @@ class MainWindow(QMainWindow):
             if from_project and parts:
                 QMessageBox.warning(
                     self, "Datos del proyecto no aplicados", "\n\n".join(parts)
+                )
+            data_warnings = self._data_warnings()
+            if data_warnings:
+                QMessageBox.warning(
+                    self, "Avisos sobre los datos",
+                    "Se han detectado posibles problemas en los datos. La suma se ha "
+                    "hecho igualmente; revísalos antes de dar el resultado por "
+                    "bueno (también aparecen en la pestaña 'Plan / Fraccionamiento' "
+                    "y en el informe PDF):\n\n"
+                    + "\n\n".join(f"• {w}" for w in data_warnings),
                 )
         else:
             self.statusBar().showMessage("Registro fallido. Revisa la selección.")
@@ -3605,6 +3650,7 @@ class MainWindow(QMainWindow):
         self._invalidate_uncertainty()
         self._constraint_panel.clear()
         path = ip.find_structure_set(self._prim_folder, self._prim.info.frame_of_reference)
+        self._struct_path = path
         if path is None:
             self._structure_panel.clear()
             self._constraint_panel.set_structures([])
@@ -3642,6 +3688,9 @@ class MainWindow(QMainWindow):
         self._dose_bed_by_role = {}
         self._dose_eqd2_by_role = {}
         self._plan_groups = []
+        self._dose_records = []
+        self._rtplan_paths = []
+        self._dose_skipped_lines = []
         self._bio_mode = "physical"
         self._set_bio_status_mode()
         for r in (getattr(self, "_radio_bed", None), getattr(self, "_radio_eqd2", None)):
@@ -3677,6 +3726,7 @@ class MainWindow(QMainWindow):
         for folder, _ in folders:
             if folder:
                 rtplan_paths.extend(ip.find_rtplans(folder))
+        self._rtplan_paths = list(rtplan_paths)
         self._patient_metadata = ip.extract_patient_metadata(rtplan_paths)
         name = self._patient_metadata.get("patient_name", "Desconocido")
         nhc = self._patient_metadata.get("patient_id", "---")
@@ -3738,6 +3788,7 @@ class MainWindow(QMainWindow):
                     "factor": 1.0,
                 })
                 group["images"].append(dose.image)
+                self._dose_records.append(self._dose_record(path, dose, role, uid))
                 dose_sum.add(dose, mat)
                 dose_sum_by_role.setdefault(
                     role, ip.DoseSum(self._prim.image)).add(dose, mat)
@@ -3770,6 +3821,7 @@ class MainWindow(QMainWindow):
                 assigned.append((os.path.basename(path), role))
 
                 uid = puid or os.path.basename(path)
+                self._dose_records.append(self._dose_record(path, dose, role, uid))
                 key = (uid, tuple(np.asarray(mat, dtype=float).ravel()))
                 info_n, info_rx = plan_info.get(uid, (None, None))
                 group = groups.setdefault(key, {
@@ -3787,6 +3839,9 @@ class MainWindow(QMainWindow):
                 group["images"].append(dose.image)
 
         self._plan_groups = [g for g in groups.values()]
+        # Se guarda antes del posible retorno: si no se pudo sumar ninguna
+        # dosis, los ignorados son justo lo que hay que avisar.
+        self._dose_skipped_lines = [f"{n} ({r})" for n, r in skipped]
         roles = ["primaria"]
         for g in self._plan_groups:
             role = g.get("role")
@@ -3808,7 +3863,6 @@ class MainWindow(QMainWindow):
         self._dose_sum = dose_sum
         self._dose_sum_by_role = dose_sum_by_role
         self._dose_assign_lines = [f"{name}: dosis {role} (en Gy)" for name, role in assigned]
-        self._dose_skipped_lines = [f"{n} ({r})" for n, r in skipped]
         self._populate_plan_tab()
         self.statusBar().showMessage(f"Dosis sumadas ({dose_sum.count}).")
         self._update_dvh()
@@ -4189,6 +4243,13 @@ class MainWindow(QMainWindow):
                 "Edítalas en la pestaña 'Plan / Fraccionamiento'.",
             )
             return
+        missing_n = ip.missing_fractions_warnings(self._plan_groups)
+        if missing_n:
+            QMessageBox.warning(
+                self, "Dosis biológica",
+                "Se calcula igualmente, pero:\n\n"
+                + "\n\n".join(f"• {w}" for w in missing_n),
+            )
         self._request_bio_compute(auto_switch=False)
 
     def _request_bio_compute(self, auto_switch=False):
@@ -4329,6 +4390,60 @@ class MainWindow(QMainWindow):
         self._progress_bio.setValue(int(max(0.0, min(100.0, float(frac)))))
         self._lbl_bio_status.setText(str(label))
 
+
+    # ------------------------------------------ comprobaciones de los datos
+    @staticmethod
+    def _dose_record(path, dose, role, uid):
+        """Datos de un RTDOSE sumado que usan las comprobaciones."""
+        return {
+            "file": os.path.basename(path),
+            "role": role,
+            "uid": uid,
+            "summation_type": getattr(dose, "summation_type", ""),
+            "units": getattr(dose, "units", ""),
+            "patient_id": getattr(dose, "patient_id", ""),
+        }
+
+    def _compute_load_warnings(self):
+        """Avisos fijos de los datos cargados (se calculan al registrar).
+
+        Tipo de dosis de cada plan, unidades, RTDOSE ignorados e ID de
+        paciente de CT, RTSTRUCT, RTPLAN y RTDOSE. Nunca bloquean la suma.
+        """
+        warnings = []
+        warnings += ip.dose_summation_warnings(self._dose_records)
+        warnings += ip.dose_units_warnings(self._dose_records)
+        skipped = getattr(self, "_dose_skipped_lines", None) or []
+        if skipped:
+            warnings.append(
+                "RTDOSE ignorados (no se pudieron asociar a ningún plan ni CT, "
+                "así que no están en la suma):\n    " + "\n    ".join(skipped)
+            )
+        sources = []
+        try:
+            if self._prim is not None and getattr(self, "_prim_folder", None):
+                sources.append(("CT primario",
+                                ip.series_patient_id(self._prim_folder, self._prim.info)))
+            if not self._chk_single_ct.isChecked():
+                for entry in self._previous_inputs:
+                    info = entry["combo_series"].currentData()
+                    if entry.get("folder") and info is not None:
+                        sources.append((f"CT {entry['name']}",
+                                        ip.series_patient_id(entry["folder"], info)))
+            if self._struct_path:
+                sources.append(("RTSTRUCT", ip.dicom_patient_id(self._struct_path)))
+            for path in self._rtplan_paths:
+                sources.append((f"RTPLAN {os.path.basename(path)}", ip.dicom_patient_id(path)))
+            for rec in self._dose_records:
+                sources.append((f"RTDOSE {rec['file']}", rec.get("patient_id", "")))
+        except Exception:  # noqa: BLE001 - una comprobación nunca debe romper la carga
+            pass
+        warnings += ip.patient_id_warnings(sources)
+        return warnings
+
+    def _data_warnings(self):
+        """Todos los avisos actuales: los de la carga más los planes sin N."""
+        return list(self._load_warnings) + ip.missing_fractions_warnings(self._plan_groups)
 
     # ------------------------------------------- incertidumbre de registro
     def _invalidate_uncertainty(self, message=None):
@@ -4636,6 +4751,26 @@ class MainWindow(QMainWindow):
                 ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.whitesmoke, colors.white]),
             ]))
             story.append(t)
+
+        # ---- 2b. Comprobaciones de los datos ----
+        from xml.sax.saxutils import escape as _xml_escape
+        data_warnings = self._data_warnings()
+        story.append(Paragraph("Comprobaciones de los Datos", section_style))
+        if data_warnings:
+            story.append(Paragraph(
+                "Se detectaron estos posibles problemas en los datos. La suma se "
+                "realizó igualmente:", body_style,
+            ))
+            for text in data_warnings:
+                story.append(Paragraph(
+                    "• " + _xml_escape(text).replace("\n", "<br/>"), small_style,
+                ))
+                story.append(Spacer(1, 2))
+        else:
+            story.append(Paragraph(
+                "Sin avisos: tipo de dosis, unidades, fracciones e identificación "
+                "del paciente coherentes en todos los archivos.", body_style,
+            ))
 
         # ---- 3. Tipo de dosis reportada ----
         mode_labels = {
