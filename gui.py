@@ -597,7 +597,7 @@ class StructurePanel(QWidget):
         combo.blockSignals(True)
         combo.clear()
         for role in self._roles:
-            combo.addItem(role)
+            combo.addItem(ip.role_label(role))
         if self._active_role not in self._roles:
             self._active_role = self._roles[0]
         combo.setCurrentIndex(self._roles.index(self._active_role))
@@ -827,7 +827,7 @@ class StructurePanel(QWidget):
         combo.blockSignals(True)
         combo.clear()
         for role in self._roles:
-            combo.addItem(role)
+            combo.addItem(ip.role_label(role))
         if self._active_role in self._roles:
             combo.setCurrentIndex(self._roles.index(self._active_role))
         combo.blockSignals(False)
@@ -2766,7 +2766,7 @@ class MainWindow(QMainWindow):
                 roles.append(entry.get("name"))
 
         for role in roles:
-            box = QGroupBox("Plan " + role.capitalize())
+            box = QGroupBox("Plan " + ip.role_label(role).capitalize())
             form = QGridLayout(box)
             form.setHorizontalSpacing(8)
             form.setVerticalSpacing(6)
@@ -3853,7 +3853,7 @@ class MainWindow(QMainWindow):
         combo_view.clear()
         combo_view.addItem("Suma total", "sum")
         for r in roles:
-            combo_view.addItem(f"Plan {r}", r)
+            combo_view.addItem(ip.plan_label(r), r)
         combo_view.blockSignals(False)
         if dose_sum.count == 0:
             self._populate_plan_tab()
@@ -4728,7 +4728,7 @@ class MainWindow(QMainWindow):
         }
         plan_data = [["Rol", "Nombre / UID", "N fracc.", "Prescrip. (Gy)"]]
         for group in self._plan_groups:
-            role = group.get("role", "?").capitalize()
+            role = ip.role_label(group.get("role", "?")).capitalize()
             uid = str(group.get("uid", "—"))
             plan_name = uid_to_name.get(uid, "")
             if plan_name:

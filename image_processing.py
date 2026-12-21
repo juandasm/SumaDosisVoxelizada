@@ -826,6 +826,21 @@ def series_patient_id(folder, info):
 # Comprobaciones de los datos antes de sumar (solo avisan, nunca bloquean).
 # ---------------------------------------------------------------------------
 
+def role_label(role):
+    """Nombre visible de un rol de plan.
+
+    El identificador interno del plan actual es "primaria" (se conserva en
+    los proyectos guardados), pero se muestra como "primario" porque
+    acompaña a "plan".
+    """
+    return "primario" if role == "primaria" else str(role)
+
+
+def plan_label(role):
+    """Texto "Plan primario" / "Plan Previo 1" para mensajes e informes."""
+    return f"Plan {role_label(role)}"
+
+
 _FRACTION_DOSE_TYPES = ("FRACTION", "FRACTION_SESSION", "BEAM_SESSION", "BRACHY_SESSION")
 _MULTI_PLAN_DOSE_TYPES = ("MULTI_PLAN", "PLAN_OVERVIEW")
 
@@ -844,7 +859,7 @@ def dose_summation_warnings(records):
         by_plan.setdefault(key, []).append(rec)
     warnings = []
     for (role, _uid), recs in by_plan.items():
-        label = f"Plan {role}"
+        label = plan_label(role)
         types = [r.get("summation_type") or "" for r in recs]
         files = {t: [r.get("file", "?") for r in recs if (r.get("summation_type") or "") == t]
                  for t in set(types)}
@@ -895,7 +910,7 @@ def dose_units_warnings(records):
         units = (rec.get("units") or "").upper()
         if units not in ("GY", "CGY"):
             warnings.append(
-                f"{rec.get('file', '?')} (plan {rec.get('role', '?')}): unidades de "
+                f"{rec.get('file', '?')} (plan {role_label(rec.get('role', '?'))}): unidades de "
                 f"dosis '{units or 'sin indicar'}' (no son Gy ni cGy). Se han tratado "
                 "como Gy."
             )
@@ -927,7 +942,7 @@ def missing_fractions_warnings(plan_groups):
     for group in plan_groups:
         if group.get("images") and int(group.get("n") or 0) <= 0:
             warnings.append(
-                f"Plan {group.get('role', '?')}: no tiene número de fracciones (N = 0), "
+                f"{plan_label(group.get('role', '?'))}: no tiene número de fracciones (N = 0), "
                 "así que no se incluye en la BED/EQD2 (sí en la dosis física). "
                 "Edítalo en la pestaña 'Plan / Fraccionamiento'."
             )
