@@ -1716,7 +1716,8 @@ def render_isodose_overlay(dose_slice, levels_gy, colors=None, opacity=1.0):
 #
 # Para cada restricción se busca, dentro de la esfera |t| ≤ radio, el
 # desplazamiento que más empeora su valor (≤: el que más lo sube; ≥: el que
-# más lo baja). Para ir rápido solo se remuestrea la caja que encierra cada
+# más lo baja). También se busca el mejor caso, para dar el resultado como
+# intervalo. Para ir rápido solo se remuestrea la caja que encierra cada
 # estructura, con la misma interpolación lineal que el resto del programa.
 # ---------------------------------------------------------------------------
 
@@ -1883,7 +1884,7 @@ def _constraint_score(constraint, dvh):
     return float(score), result
 
 
-def _search_role_worst(score_fn, shifts, role, radius):
+def _search_role_extreme(score_fn, shifts, role, radius):
     """Busca el error de `role` que maximiza `score_fn` con los demás fijos.
 
     Rejilla gruesa (paso radio/2 más la superficie) y después ascenso por
@@ -1913,6 +1914,27 @@ def _search_role_worst(score_fn, shifts, role, radius):
             if not improved:
                 break
     return best_t, best
+
+
+def _search_extreme(score_fn, roles, radius):
+    """Errores {rol: (x, y, z)} que maximizan `score_fn` dentro de la esfera.
+
+    Con un solo plan previo es una búsqueda directa; con varios se alterna la
+    búsqueda de cada rol (con los demás fijos) hasta que nada cambia.
+    """
+    shifts = {role: np.zeros(3) for role in roles}
+    best = score_fn(shifts)
+    for _ in range(3 if len(roles) > 1 else 1):
+        changed = False
+        for role in roles:
+            t, s = _search_role_extreme(score_fn, shifts, role, radius)
+            if not np.allclose(t, shifts[role]):
+                changed = True
+            shifts[role] = t
+            best = s
+        if not changed:
+            break
+    return shifts, best
 
 
 def _role_trf_matrix(masks, role, trfs_by_role, background_trf_by_role, order, shape):
@@ -1945,10 +1967,15 @@ def registration_uncertainty(plan_groups, reference_image, masks, constraints,
     `constraints` es una lista de (índice de estructura, DVHConstraint) y
     `mode` uno de "physical", "bed" o "eqd2" (la dosis total en ese modo).
 
-    Devuelve una lista (mismo orden) de dicts con ``nominal`` y ``worst``
-    (ConstraintResult), ``delta`` (peor − nominal), ``shifts`` ({rol: array
-    (x, y, z) en mm, coordenadas DICOM del paciente}) y ``evaluations``; o un
-    dict con ``error`` si no se pudo evaluar.
+    Además del peor caso se busca el mejor (el error más favorable), para dar
+    el resultado como intervalo.
+
+    Devuelve una lista (mismo orden) de dicts con ``nominal``, ``worst`` y
+    ``best`` (ConstraintResult), ``delta`` y ``best_delta`` (diferencia con el
+    nominal), ``shifts`` y ``best_shifts`` ({rol: array (x, y, z) en mm,
+    coordenadas DICOM del paciente}), ``low``/``high`` (extremos del
+    intervalo) y ``evaluations``; o un dict con ``error`` si no se pudo
+    evaluar.
     """
     def report(frac, label):
         if progress_cb is not None:
@@ -2031,30 +2058,28 @@ def registration_uncertainty(plan_groups, reference_image, masks, constraints,
             results.append({"error": nominal.summary, "nominal": nominal})
             continue
 
-        def score_fn(shifts, constraint=constraint, evaluator=evaluator):
+        def score_fn(shifts, sign=1.0, constraint=constraint, evaluator=evaluator):
             score, _ = _constraint_score(constraint, evaluator.dvh(shifts))
-            return float("-inf") if score is None else score
+            return float("-inf") if score is None else sign * score
 
-        shifts = dict(zero_shifts)
-        best = nominal_score
-        for _ in range(3 if len(roles) > 1 else 1):
-            changed = False
-            for role in roles:
-                t, s = _search_role_worst(score_fn, shifts, role, radius)
-                if not np.allclose(t, shifts[role]):
-                    changed = True
-                shifts[role] = t
-                best = s
-            if not changed:
-                break
-        _, worst = _constraint_score(constraint, evaluator.dvh(shifts))
+        report(2.0 + 96.0 * (k + 0.5) / n_total, f"{label}: buscando el mejor caso...")
+        worst_shifts, _ = _search_extreme(score_fn, roles, radius)
+        best_shifts, _ = _search_extreme(
+            lambda s, f=score_fn: f(s, sign=-1.0), roles, radius
+        )
+        _, worst = _constraint_score(constraint, evaluator.dvh(worst_shifts))
+        _, best = _constraint_score(constraint, evaluator.dvh(best_shifts))
         results.append({
             "nominal": nominal,
             "worst": worst,
+            "best": best,
             "delta": worst.actual - nominal.actual,
-            "shifts": {role: np.asarray(t, dtype=float) for role, t in shifts.items()},
+            "best_delta": best.actual - nominal.actual,
+            "low": min(worst.actual, best.actual, nominal.actual),
+            "high": max(worst.actual, best.actual, nominal.actual),
+            "shifts": {r: np.asarray(t, dtype=float) for r, t in worst_shifts.items()},
+            "best_shifts": {r: np.asarray(t, dtype=float) for r, t in best_shifts.items()},
             "evaluations": evaluator.evaluations,
-            "score": best,
         })
     report(100.0, "Listo.")
     return results
