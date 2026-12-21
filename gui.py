@@ -1265,11 +1265,18 @@ class ConstraintPanel(QWidget):
     """
 
     request_evaluate = Signal()
+    request_uncertainty = Signal(float)   # radio de la esfera de error (mm)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._constraints = []   # (structure_name, DVHConstraint)
         self._results = {}       # id(constraint) -> ConstraintResult
+        # Incertidumbre de registro: id(constraint) -> (constraint, resultado)
+        # y datos del cálculo ({"mode", "radius"}) para mostrarlo solo cuando
+        # la dosis visible es la misma con la que se calculó.
+        self._unc_results = {}
+        self._unc_info = None
+        self._dose_context = ("physical", True)   # (modo, ¿suma total?)
         self._build_ui()
 
     def _build_ui(self):
@@ -1367,6 +1374,49 @@ class ConstraintPanel(QWidget):
         layout.addWidget(config)
         self._on_metric_changed()
 
+        # --- Incertidumbre del registro rígido -----------------------------
+        unc_box = QGroupBox("Incertidumbre del registro rígido (intervalo y peor caso)")
+        unc_layout = QGridLayout(unc_box)
+        unc_layout.setHorizontalSpacing(8)
+        unc_layout.setVerticalSpacing(4)
+        unc_layout.addWidget(QLabel("Radio de error:"), 0, 0)
+        self._spin_unc_radius = QDoubleSpinBox()
+        self._spin_unc_radius.setRange(0.5, 20.0)
+        self._spin_unc_radius.setSingleStep(0.5)
+        self._spin_unc_radius.setDecimals(1)
+        self._spin_unc_radius.setValue(5.0)
+        self._spin_unc_radius.setSuffix(" mm")
+        self._spin_unc_radius.setToolTip(
+            "Error máximo de traslación supuesto en el registro (matriz del SRO) "
+            "de cada CT previo."
+        )
+        unc_layout.addWidget(self._spin_unc_radius, 0, 1)
+        self._btn_unc = QPushButton("Calcular peor caso")
+        self._btn_unc.setToolTip(
+            "Desplaza la dosis de cada plan previo dentro de una esfera del radio "
+            "indicado y busca, para cada restricción, la posición más desfavorable "
+            "(≤: la que más sube el valor; ≥: la que más lo baja) y la más "
+            "favorable, para dar el resultado como intervalo. La dosis "
+            "primaria y las estructuras no se mueven. Se calcula sobre la suma "
+            "total en el modo de dosis activo (Física, BED o EQD2)."
+        )
+        self._btn_unc.clicked.connect(
+            lambda: self.request_uncertainty.emit(float(self._spin_unc_radius.value()))
+        )
+        unc_layout.addWidget(self._btn_unc, 0, 2)
+        self._progress_unc = QProgressBar()
+        self._progress_unc.setVisible(False)
+        unc_layout.addWidget(self._progress_unc, 0, 3)
+        unc_layout.setColumnStretch(3, 1)
+        self._lbl_unc_status = QLabel(
+            "Supone un error de traslación en el registro de cada CT previo y "
+            "busca la posición más desfavorable para cada restricción."
+        )
+        self._lbl_unc_status.setWordWrap(True)
+        self._lbl_unc_status.setStyleSheet("color: #555555;")
+        unc_layout.addWidget(self._lbl_unc_status, 1, 0, 1, 4)
+        layout.addWidget(unc_box)
+
         # --- Lista de restricciones y resultados ---------------------------
         self._msg = QLabel("Añade restricciones para evaluar el cumplimiento del plan.")
         self._msg.setWordWrap(True)
@@ -1433,7 +1483,170 @@ class ConstraintPanel(QWidget):
         """Vacía la lista de restricciones."""
         self._constraints = []
         self._results = {}
+        self._unc_results = {}
+        self._unc_info = None
         self._rebuild_list()
+
+    # ------------------------------------------- incertidumbre de registro
+    _MODE_LABELS = {"physical": "Física", "bed": "BED", "eqd2": "EQD2"}
+
+    def constraints(self):
+        """Copia de la lista [(nombre de estructura, DVHConstraint)]."""
+        return list(self._constraints)
+
+    def uncertainty_radius(self):
+        return float(self._spin_unc_radius.value())
+
+    def set_uncertainty_radius(self, value):
+        try:
+            self._spin_unc_radius.setValue(float(value))
+        except (TypeError, ValueError):
+            pass
+
+    def uncertainty_report(self):
+        """Estado del cálculo para el informe: None o (info, ¿aplicable?).
+
+        Es aplicable si corresponde a la dosis que se está mostrando (mismo
+        modo y suma total); si es de otro modo el informe solo lo indica.
+        """
+        if not self._unc_results or self._unc_info is None:
+            return None
+        applicable = self._dose_context == (self._unc_info.get("mode"), True)
+        return dict(self._unc_info), applicable
+
+    def uncertainty_for(self, constraint):
+        """Resultado de incertidumbre de una restricción (o None)."""
+        return self._uncertainty_for(constraint)
+
+    @classmethod
+    def mode_label(cls, mode):
+        return cls._MODE_LABELS.get(mode, str(mode))
+
+    @staticmethod
+    def uncertainty_range(unc):
+        """(bajo, alto, Δ bajo, Δ alto, ¿el peor es el alto?) de un resultado."""
+        nominal = unc["nominal"].actual
+        worst = unc["worst"].actual
+        best = unc.get("best").actual if unc.get("best") is not None else nominal
+        low, high = min(worst, best, nominal), max(worst, best, nominal)
+        worst_is_high = worst >= best
+        return low, high, low - nominal, high - nominal, worst_is_high
+
+    def set_dose_context(self, mode, is_sum):
+        """Modo de dosis visible y si se ve la suma total (no un plan suelto)."""
+        self._dose_context = (mode, bool(is_sum))
+
+    def set_uncertainty_busy(self, busy):
+        """Bloquea el botón y muestra la barra de progreso durante el cálculo."""
+        self._btn_unc.setEnabled(not busy)
+        self._spin_unc_radius.setEnabled(not busy)
+        self._progress_unc.setVisible(busy)
+        if busy:
+            self._progress_unc.setValue(0)
+
+    def set_uncertainty_progress(self, frac, label):
+        self._progress_unc.setValue(int(max(0.0, min(100.0, float(frac)))))
+        self._lbl_unc_status.setText(str(label))
+
+    def set_uncertainty_status(self, text):
+        self._lbl_unc_status.setText(str(text))
+
+    def set_uncertainty_results(self, pairs, info):
+        """Guarda los resultados: `pairs` = [(DVHConstraint, dict de resultado)]."""
+        self._unc_results = {id(c): (c, r) for c, r in pairs}
+        self._unc_info = dict(info)
+        mode = self._MODE_LABELS.get(info.get("mode"), "?")
+        self._lbl_unc_status.setText(
+            f"Intervalo y peor caso calculados con un error de hasta {info.get('radius', 0):g} mm "
+            f"en el registro de cada CT previo (dosis {mode}, suma total)."
+        )
+        self._rebuild_list()
+
+    def clear_uncertainty(self, message=None):
+        """Descarta los resultados (las dosis o los datos han cambiado)."""
+        had = bool(self._unc_results)
+        self._unc_results = {}
+        self._unc_info = None
+        if message is not None and had:
+            self._lbl_unc_status.setText(message)
+        if had:
+            self._rebuild_list()
+
+    def _uncertainty_for(self, constraint):
+        entry = self._unc_results.get(id(constraint))
+        if entry is None or entry[0] is not constraint:
+            return None
+        return entry[1]
+
+    @staticmethod
+    def _format_shift(vec):
+        return "(" + ", ".join(f"{v:+.1f}" for v in np.asarray(vec, dtype=float)) + ") mm"
+
+    @classmethod
+    def format_shifts(cls, shifts):
+        """Texto "Previo 1: (+0.0, +4.6, -1.9) mm; Previo 2: ..."."""
+        return "; ".join(f"{role}: {cls._format_shift(t)}" for role, t in shifts.items())
+
+    def _uncertainty_widget(self, constraint):
+        """Línea con el peor caso de la restricción (o None si no hay)."""
+        unc = self._uncertainty_for(constraint)
+        if unc is None or self._unc_info is None:
+            return None
+        label = QLabel()
+        label.setWordWrap(True)
+        mode = self._unc_info.get("mode")
+        if self._dose_context != (mode, True):
+            label.setText(
+                f"Peor caso calculado sobre la suma total en dosis "
+                f"{self._MODE_LABELS.get(mode, '?')}: selecciona ese modo y "
+                "'Suma total' para verlo."
+            )
+            label.setStyleSheet("color: #888888; font-style: italic;")
+            return label
+        if "error" in unc:
+            label.setText(f"Peor caso: no evaluable ({unc['error']})")
+            label.setStyleSheet("color: #b8860b;")
+            return label
+        worst = unc["worst"]
+        if worst.passed:
+            mark, color = "✅", "#2e7d32"
+        elif worst.warning:
+            mark, color = "❗", "#f57c00"
+        else:
+            mark, color = "❌", "#d32f2f"
+        radius = self._unc_info.get("radius", 0.0)
+        unit = worst.unit
+        low, high, d_low, d_high, worst_is_high = self.uncertainty_range(unc)
+        low_txt = f"{low:.2f}"
+        high_txt = f"{high:.2f}"
+        d_low_txt = f"{d_low:+.2f}"
+        d_high_txt = f"{d_high:+.2f}"
+        if worst_is_high:
+            high_txt, d_high_txt = f"<b>{high_txt}</b>", f"<b>{d_high_txt}</b>"
+        else:
+            low_txt, d_low_txt = f"<b>{low_txt}</b>", f"<b>{d_low_txt}</b>"
+        label.setText(
+            f"{mark} <b>Error de registro ±{radius:g} mm:</b> "
+            f"{low_txt} – {high_txt} {unit} "
+            f"({d_low_txt} / {d_high_txt} respecto a {unc['nominal'].actual:.2f}) "
+            f"— peor caso con la dosis previa desplazada {self.format_shifts(unc['shifts'])}"
+        )
+        label.setStyleSheet(f"color: {color};")
+        best_shifts = unc.get("best_shifts") or {}
+        label.setToolTip(
+            "Intervalo de la restricción con un error de registro de hasta "
+            f"{radius:g} mm en cada CT previo. En negrita, el extremo más "
+            "desfavorable (el icono dice si se cumple en ese caso).\n"
+            f"Peor caso: {worst.actual:.2f} {unit} — {self.format_shifts(unc['shifts'])}\n"
+            + (f"Mejor caso: {unc['best'].actual:.2f} {unit} — "
+               f"{self.format_shifts(best_shifts)}\n" if unc.get("best") is not None else "")
+            + "Desplazamiento de la dosis de cada plan previo respecto al CT "
+            "primario, en coordenadas DICOM del paciente (x, y, z):\n"
+            "  x: + hacia la izquierda del paciente\n"
+            "  y: + hacia posterior\n"
+            "  z: + hacia craneal"
+        )
+        return label
 
     def _on_add(self):
         name = self._combo_structure.currentText()
@@ -1471,6 +1684,7 @@ class ConstraintPanel(QWidget):
             (n, c) for n, c in self._constraints if c is not constraint
         ]
         self._results.pop(id(constraint), None)
+        self._unc_results.pop(id(constraint), None)
         self._rebuild_list()
         self.request_evaluate.emit()
 
@@ -1553,14 +1767,24 @@ class ConstraintPanel(QWidget):
         del_btn.clicked.connect(lambda _=False, c=constraint: self._remove_constraint(c))
 
         row = QWidget()
-        h = QHBoxLayout(row)
-        h.setContentsMargins(4, 2, 4, 2)
+        v = QVBoxLayout(row)
+        v.setContentsMargins(4, 2, 4, 2)
+        v.setSpacing(2)
+        h = QHBoxLayout()
+        h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(8)
         h.addWidget(status)
         h.addWidget(desc, 1)
         h.addWidget(detail)
         h.addWidget(edit_btn)
         h.addWidget(del_btn)
+        v.addLayout(h)
+        unc_label = self._uncertainty_widget(constraint)
+        if unc_label is not None:
+            unc_row = QHBoxLayout()
+            unc_row.setContentsMargins(28, 0, 0, 0)
+            unc_row.addWidget(unc_label, 1)
+            v.addLayout(unc_row)
         return row
 
     def _edit_constraint(self, name, constraint):
@@ -1853,11 +2077,48 @@ class _BioComputeWorker(QObject):
             self.error.emit(str(exc))
 
 
+class _UncertaintyWorker(QObject):
+    """Calcula el peor caso por error de registro en un hilo aparte."""
+
+    progress = Signal(float, str)   # (fracción 0-100, etiqueta)
+    finished = Signal(object)       # dict con "results" y datos del snapshot
+    error = Signal(str)
+
+    def run_job(self, snapshot):
+        try:
+            results = ip.registration_uncertainty(
+                snapshot["plan_groups"],
+                snapshot["reference_image"],
+                snapshot["masks"],
+                [(idx, c) for idx, c, _ in snapshot["constraints"]],
+                mode=snapshot["mode"],
+                radius_mm=snapshot["radius"],
+                alpha_betas=snapshot["alpha_betas"],
+                order=snapshot["order"],
+                background_ab=snapshot["background_ab"],
+                trfs_by_role=snapshot.get("trfs_by_role"),
+                background_trf_by_role=snapshot.get("background_trf_by_role"),
+                mask_names=snapshot.get("mask_names"),
+                progress_cb=self.progress.emit,
+            )
+            self.finished.emit({
+                "results": results,
+                "constraints": [c for _, c, _ in snapshot["constraints"]],
+                "mode": snapshot["mode"],
+                "radius": snapshot["radius"],
+                "generation": snapshot["generation"],
+            })
+        except Exception as exc:  # noqa: BLE001 - se notifica a la GUI
+            self.error.emit(str(exc))
+
+
 class MainWindow(QMainWindow):
     """Ventana principal de la aplicación de registro rígido de TC."""
 
     # Solicitud de recálculo (BED/EQD2 + suma física) desde la GUI al worker.
     _bio_job_requested = Signal(object)
+    # Solicitud de cálculo de incertidumbre de registro al worker.
+    _unc_job_requested = Signal(object)
 
     def __init__(self):
         super().__init__()
@@ -1888,6 +2149,8 @@ class MainWindow(QMainWindow):
         self._bio_running = False    # recálculo en curso
         self._bio_pending = False    # hubo ediciones durante el cálculo (relanzar)
         self._bio_generation = 0     # cambia con cada carga de dosis (descarta resultados viejos)
+        self._unc_running = False    # cálculo de incertidumbre de registro en curso
+        self._unc_generation = 0     # cambia cuando las dosis/datos dejan de valer
         # Configuración de un proyecto cargado (estructuras + restricciones)
         # que se aplicará al terminar el siguiente registro correcto.
         self._pending_project_state = None
@@ -1930,6 +2193,15 @@ class MainWindow(QMainWindow):
         self._bio_worker.finished.connect(self._on_bio_finished)
         self._bio_worker.error.connect(self._on_bio_error)
         self._bio_job_requested.connect(self._bio_worker.run_job)
+
+        # Hilo para la incertidumbre de registro (peor caso por restricción).
+        self._unc_worker = _UncertaintyWorker()
+        self._unc_thread = QThread(self)
+        self._unc_worker.moveToThread(self._unc_thread)
+        self._unc_worker.progress.connect(self._constraint_panel.set_uncertainty_progress)
+        self._unc_worker.finished.connect(self._on_uncertainty_finished)
+        self._unc_worker.error.connect(self._on_uncertainty_error)
+        self._unc_job_requested.connect(self._unc_worker.run_job)
 
         QApplication.instance().installEventFilter(self)
 
@@ -2405,6 +2677,7 @@ class MainWindow(QMainWindow):
         # Pestaña 3: Restricciones del DVH.
         self._constraint_panel = ConstraintPanel()
         self._constraint_panel.request_evaluate.connect(self._evaluate_constraints)
+        self._constraint_panel.request_uncertainty.connect(self._start_uncertainty)
         self._tabs.addTab(self._constraint_panel, "Restricciones")
 
         return self._tabs
@@ -2880,6 +3153,7 @@ class MainWindow(QMainWindow):
                 for name, c in self._constraint_panel._constraints
             ],
             "plans": self._plans_state(),
+            "uncertainty_radius_mm": self._constraint_panel.uncertainty_radius(),
         }
         try:
             with open(path, "w", encoding="utf-8") as fh:
@@ -3000,6 +3274,7 @@ class MainWindow(QMainWindow):
                 for name, c in self._constraint_panel._constraints
             ],
             "plans": self._plans_state(),
+            "uncertainty_radius_mm": self._constraint_panel.uncertainty_radius(),
         }
 
     def _apply_loaded_state(self, data):
@@ -3029,6 +3304,8 @@ class MainWindow(QMainWindow):
             missing_plans = self._restore_plans(data.get("plans"))
             self._populate_plan_tab()
         panel = self._constraint_panel
+        if data.get("uncertainty_radius_mm") is not None:
+            panel.set_uncertainty_radius(data.get("uncertainty_radius_mm"))
         panel._constraints = []
         panel._results = {}
         for entry in (data.get("constraints") or []):
@@ -3325,6 +3602,7 @@ class MainWindow(QMainWindow):
     def _load_structures(self):
         """Auto-detecta el RTSTRUCT del primario y actualiza el panel de estructuras."""
         self._structures = None
+        self._invalidate_uncertainty()
         self._constraint_panel.clear()
         path = ip.find_structure_set(self._prim_folder, self._prim.info.frame_of_reference)
         if path is None:
@@ -3356,6 +3634,7 @@ class MainWindow(QMainWindow):
         # Cualquier cálculo BED/EQD2 en curso pertenece a las dosis anteriores:
         # al cambiar la generación su resultado se descartará al llegar.
         self._bio_generation += 1
+        self._invalidate_uncertainty()
         self._dose_sum = None
         self._dose_bed = None
         self._dose_eqd2 = None
@@ -3864,6 +4143,8 @@ class MainWindow(QMainWindow):
 
     def _evaluate_constraints(self):
         """Re-evalúa las restricciones con los DVH en caché."""
+        target = self._combo_dose_view.currentData()
+        self._constraint_panel.set_dose_context(self._bio_mode, target in (None, "sum"))
         self._constraint_panel.evaluate(self._dvh_data)
 
     # --------------------------------------------------- dosis biológica
@@ -3997,6 +4278,10 @@ class MainWindow(QMainWindow):
                 "cálculo. Pulsa 'Calcular Dosis Biológica' de nuevo."
             )
             return
+        # α/β, TRF o fracciones pueden haber cambiado: el peor caso ya no vale.
+        self._invalidate_uncertainty(
+            "Dosis recalculada: vuelve a calcular el peor caso del registro."
+        )
         self._dose_bed = ip.DoseArrayView(result["bed_total"])
         self._dose_eqd2 = ip.DoseArrayView(result["eqd2_total"])
         self._dose_sum = ip.DoseArrayView(result["physical_total"])
@@ -4044,6 +4329,92 @@ class MainWindow(QMainWindow):
         self._progress_bio.setValue(int(max(0.0, min(100.0, float(frac)))))
         self._lbl_bio_status.setText(str(label))
 
+
+    # ------------------------------------------- incertidumbre de registro
+    def _invalidate_uncertainty(self, message=None):
+        """Descarta el peor caso calculado (y el que esté en curso)."""
+        self._unc_generation += 1
+        if hasattr(self, "_constraint_panel"):
+            self._constraint_panel.clear_uncertainty(message)
+
+    def _start_uncertainty(self, radius):
+        """Valida los datos y encarga el cálculo del peor caso al hilo."""
+        title = "Incertidumbre del registro"
+        if self._unc_running:
+            return
+        if self._prim is None:
+            QMessageBox.warning(self, title, "Registra primero los CT.")
+            return
+        if self._chk_single_ct.isChecked():
+            QMessageBox.information(
+                self, title,
+                "En modo un solo CT todas las dosis están sobre la misma imagen "
+                "y no hay registro rígido entre CT: no se aplica esta incertidumbre.",
+            )
+            return
+        if self._structures is None:
+            QMessageBox.warning(self, title, "No hay estructuras cargadas (RTSTRUCT).")
+            return
+        if not any(g.get("role", "primaria") != "primaria" and g.get("images")
+                   for g in self._plan_groups):
+            QMessageBox.warning(
+                self, title,
+                "No hay dosis de planes previos registrados. El error de registro "
+                "solo afecta a las dosis que se llevan al CT primario con la matriz "
+                "del SRO.",
+            )
+            return
+        names = list(self._structures.names)
+        constraints = [
+            (names.index(name), constraint, name)
+            for name, constraint in self._constraint_panel.constraints()
+            if name in names
+        ]
+        if not constraints:
+            QMessageBox.warning(
+                self, title,
+                "Añade primero restricciones: el peor caso se busca para cada una.",
+            )
+            return
+        mode = self._bio_mode
+        if (mode == "bed" and self._dose_bed is None) or (
+                mode == "eqd2" and self._dose_eqd2 is None):
+            mode = "physical"   # es la dosis que se está mostrando
+        snapshot = self._prepare_bio_snapshot()
+        snapshot.update({
+            "constraints": constraints,
+            "mode": mode,
+            "radius": float(radius),
+            "generation": self._unc_generation,
+        })
+        self._unc_running = True
+        self._constraint_panel.set_uncertainty_busy(True)
+        self._constraint_panel.set_uncertainty_status("Calculando el peor caso...")
+        if not self._unc_thread.isRunning():
+            self._unc_thread.start()
+        self._unc_job_requested.emit(snapshot)
+
+    def _on_uncertainty_finished(self, payload):
+        """Muestra el peor caso en el panel de restricciones."""
+        self._unc_running = False
+        self._constraint_panel.set_uncertainty_busy(False)
+        if payload.get("generation") != self._unc_generation:
+            self._constraint_panel.set_uncertainty_status(
+                "Resultado descartado: las dosis o las estructuras cambiaron durante "
+                "el cálculo. Vuelve a pulsar 'Calcular peor caso'."
+            )
+            return
+        pairs = list(zip(payload["constraints"], payload["results"]))
+        self._constraint_panel.set_uncertainty_results(
+            pairs, {"mode": payload["mode"], "radius": payload["radius"]}
+        )
+        self.statusBar().showMessage("Peor caso del registro calculado.")
+
+    def _on_uncertainty_error(self, message):
+        self._unc_running = False
+        self._constraint_panel.set_uncertainty_busy(False)
+        self._constraint_panel.set_uncertainty_status(f"Error en el cálculo: {message}")
+        QMessageBox.critical(self, "Incertidumbre del registro", str(message))
 
     # ------------------------------------------------------------- ventana HU
     def _on_window_preset_changed(self):
@@ -4346,9 +4717,42 @@ class MainWindow(QMainWindow):
         # ---- 7. Restricciones ----
         constraints = self._constraint_panel._constraints
         results = self._constraint_panel._results
+        cpanel = self._constraint_panel
+        # Incertidumbre del registro: solo si se calculó con la misma dosis
+        # que recoge el informe (mismo modo y suma total).
+        unc_state = cpanel.uncertainty_report()
+        unc_info = unc_state[0] if unc_state is not None else None
+        unc_on = unc_state is not None and unc_state[1]
+
+        def status_icon(passed, warning):
+            d = Drawing(15, 15)
+            if passed:
+                d.add(PolyLine([3, 7, 7, 3, 13, 11],
+                               strokeColor=colors.HexColor("#2e7d32"),
+                               strokeWidth=2))
+            elif warning:
+                d.add(Line(7.5, 6, 7.5, 13,
+                           strokeColor=colors.HexColor("#f57c00"),
+                           strokeWidth=2))
+                d.add(Circle(7.5, 3, 1.5,
+                             fillColor=colors.HexColor("#f57c00")))
+            else:
+                d.add(Line(4, 4, 11, 11,
+                           strokeColor=colors.HexColor("#c62828"),
+                           strokeWidth=2))
+                d.add(Line(4, 11, 11, 4,
+                           strokeColor=colors.HexColor("#c62828"),
+                           strokeWidth=2))
+            return d
+
         if constraints:
             cblock = [Paragraph("Evaluación de Restricciones", section_style)]
-            cdata = [["#", "Estructura", "Vol. (cc)", "Métrica", "Límite", "Real", "Resultado"]]
+            header = ["#", "Estructura", "Vol. (cc)", "Métrica", "Límite", "Real", "Resultado"]
+            if unc_on:
+                radius = unc_info.get("radius", 0.0)
+                header += [f"Rango ±{radius:g} mm", "Dif. peor", "Peor caso"]
+            cdata = [header]
+            shift_lines = []
             for idx, (name, c) in enumerate(constraints, 1):
                 r = results.get(id(c))
                 passed = r is not None and r.passed
@@ -4365,31 +4769,29 @@ class MainWindow(QMainWindow):
                     limit_str = "—"
                     actual_str = r.formatted() if r else "—"
                 metric = c.description.split(c.op_symbol)[0].strip()
-                if passed:
-                    d = Drawing(15, 15)
-                    d.add(PolyLine([3, 7, 7, 3, 13, 11],
-                                   strokeColor=colors.HexColor("#2e7d32"),
-                                   strokeWidth=2))
-                    status = d
-                elif warning:
-                    d = Drawing(15, 15)
-                    d.add(Line(7.5, 6, 7.5, 13,
-                               strokeColor=colors.HexColor("#f57c00"),
-                               strokeWidth=2))
-                    d.add(Circle(7.5, 3, 1.5,
-                                 fillColor=colors.HexColor("#f57c00")))
-                    status = d
-                else:
-                    d = Drawing(15, 15)
-                    d.add(Line(4, 4, 11, 11,
-                               strokeColor=colors.HexColor("#c62828"),
-                               strokeWidth=2))
-                    d.add(Line(4, 11, 11, 4,
-                               strokeColor=colors.HexColor("#c62828"),
-                               strokeWidth=2))
-                    status = d
-                cdata.append([str(idx), name, vol_str, metric, limit_str, actual_str, status])
-            cw = [20, 75, 45, 60, 90, 60, page_w - 350]
+                row = [str(idx), name, vol_str, metric, limit_str, actual_str,
+                       status_icon(passed, warning)]
+                if unc_on:
+                    unc = cpanel.uncertainty_for(c)
+                    if unc is not None and "error" not in unc:
+                        worst = unc["worst"]
+                        low, high, _, _, _ = cpanel.uncertainty_range(unc)
+                        row += [
+                            f"{low:.2f} – {high:.2f} {worst.unit}",
+                            f"{unc['delta']:+.2f} {worst.unit}",
+                            status_icon(worst.passed, worst.warning),
+                        ]
+                        shift_lines.append(
+                            f"#{idx} {name} {metric}: {cpanel.format_shifts(unc['shifts'])}"
+                        )
+                    else:
+                        row += ["—", "—", "—"]
+                cdata.append(row)
+            if unc_on:
+                fixed = [16, 64, 36, 50, 64, 46, 40, 82, 44]
+                cw = fixed + [page_w - sum(fixed)]
+            else:
+                cw = [20, 75, 45, 60, 90, 60, page_w - 350]
             t2 = Table(cdata, colWidths=cw)
             style_cmds = [
                 ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#455a64")),
@@ -4401,9 +4803,55 @@ class MainWindow(QMainWindow):
                 ("ALIGN", (6, 0), (6, -1), "CENTER"),
                 ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.whitesmoke, colors.white]),
             ]
+            if unc_on:
+                style_cmds += [
+                    ("ALIGN", (7, 0), (9, -1), "CENTER"),
+                    ("BACKGROUND", (7, 0), (9, 0), colors.HexColor("#37474f")),
+                ]
             t2.setStyle(TableStyle(style_cmds))
             cblock.append(t2)
             story.append(KeepTogether(cblock))
+
+            # Nota de método de la incertidumbre del registro rígido.
+            if unc_on:
+                mode_txt = cpanel.mode_label(unc_info.get("mode"))
+                story.append(Spacer(1, 4))
+                story.append(Paragraph(
+                    "<b>Incertidumbre del registro rígido.</b> Se ha supuesto un "
+                    f"error de traslación de hasta {radius:g} mm en el registro "
+                    "(matriz del SRO) de cada CT previo. La dosis primaria y las "
+                    "estructuras no se desplazan; la dosis de cada plan previo se "
+                    "desplaza dentro de esa esfera y, para cada restricción, se "
+                    "buscan la posición más desfavorable y la más favorable "
+                    f"(dosis {mode_txt}, suma total). <i>Rango</i>: intervalo de "
+                    "valores obtenido. <i>Dif. peor</i>: diferencia del caso más "
+                    "desfavorable respecto al valor real. <i>Peor caso</i>: "
+                    "cumplimiento de la restricción en ese caso.",
+                    small_style,
+                ))
+                if shift_lines:
+                    story.append(Paragraph(
+                        "Desplazamiento más desfavorable de la dosis previa "
+                        "(coordenadas DICOM del paciente; x: + izquierda, "
+                        "y: + posterior, z: + craneal):<br/>"
+                        + "<br/>".join(shift_lines),
+                        small_style,
+                    ))
+            elif unc_state is not None:
+                story.append(Spacer(1, 4))
+                story.append(Paragraph(
+                    "<b>Incertidumbre del registro rígido:</b> se calculó en "
+                    f"dosis {cpanel.mode_label(unc_info.get('mode'))} (suma total) "
+                    "y no corresponde a la dosis de este informe, por lo que no "
+                    "se incluye.",
+                    small_style,
+                ))
+            elif self._prev_vols and not self._chk_single_ct.isChecked():
+                story.append(Spacer(1, 4))
+                story.append(Paragraph(
+                    "<b>Incertidumbre del registro rígido:</b> no calculada.",
+                    small_style,
+                ))
 
         # ---- Generar ----
         try:
@@ -4492,4 +4940,9 @@ class MainWindow(QMainWindow):
         if not self._bio_thread.wait(8000):
             self._bio_thread.terminate()
             self._bio_thread.wait(2000)
+        self._unc_thread.requestInterruption()
+        self._unc_thread.quit()
+        if not self._unc_thread.wait(8000):
+            self._unc_thread.terminate()
+            self._unc_thread.wait(2000)
         super().closeEvent(event)

@@ -1307,6 +1307,12 @@ def compute_dvh(dose_array, mask, num_bins=400):
     vacía devuelve arrays con un solo elemento.
     """
     vals = np.asarray(dose_array, dtype=np.float32)[np.asarray(mask, dtype=bool)]
+    return _dvh_from_values(vals, num_bins)
+
+
+def _dvh_from_values(vals, num_bins=400):
+    """DVH acumulativo (x_gy, y_pct) a partir de las dosis de los vóxeles."""
+    vals = np.asarray(vals, dtype=np.float32)
     if vals.size == 0:
         return np.array([0.0], dtype=np.float32), np.array([0.0], dtype=np.float32)
     dmax = float(vals.max())
@@ -1430,15 +1436,25 @@ def build_structure_dvh(dose_array, mask, spacing_mm):
     DVH y estadísticos exactos sobre los vóxeles de la estructura.
     """
     mask_bool = np.asarray(mask, dtype=bool)
-    x, y = compute_dvh(dose_array, mask_bool)
     vals = np.asarray(dose_array, dtype=np.float32)[mask_bool]
+    volume_cc = structure_volume_cc(mask_bool, spacing_mm)
+    return structure_dvh_from_values(vals, volume_cc)
+
+
+def structure_dvh_from_values(vals, volume_cc):
+    """`StructureDVH` a partir de las dosis (Gy) de los vóxeles de la estructura.
+
+    Es el mismo cálculo que `build_structure_dvh`, pero sin la matriz 3D: lo
+    usa la incertidumbre de registro, que solo evalúa los vóxeles del órgano.
+    """
+    vals = np.asarray(vals, dtype=np.float32)
+    x, y = _dvh_from_values(vals)
     if vals.size:
         dmin = float(vals.min())
         dmax = float(vals.max())
         dmean = float(vals.mean())
     else:
         dmin = dmax = dmean = 0.0
-    volume_cc = structure_volume_cc(mask_bool, spacing_mm)
     return StructureDVH(x, y, dmin, dmax, dmean, volume_cc)
 
 
@@ -1688,3 +1704,382 @@ def render_isodose_overlay(dose_slice, levels_gy, colors=None, opacity=1.0):
         if not painted:
             continue
     return overlay if overlay[..., 3].any() else None
+
+
+# ---------------------------------------------------------------------------
+# Incertidumbre del registro rígido (peor caso dentro de una esfera).
+#
+# El registro de cada CT previo (matriz del SRO) puede estar desplazado. Para
+# un error de traslación t (mm, en el sistema del CT primario) la matriz real
+# sería T(t)·M, es decir, la dosis del plan previo queda desplazada +t sobre
+# el primario. Las estructuras y la dosis primaria no se mueven.
+#
+# Para cada restricción se busca, dentro de la esfera |t| ≤ radio, el
+# desplazamiento que más empeora su valor (≤: el que más lo sube; ≥: el que
+# más lo baja). También se busca el mejor caso, para dar el resultado como
+# intervalo. Para ir rápido solo se remuestrea la caja que encierra cada
+# estructura, con la misma interpolación lineal que el resto del programa.
+# ---------------------------------------------------------------------------
+
+UNCERTAINTY_MODES = ("physical", "bed", "eqd2")
+
+# Vecinos de un punto en una rejilla cúbica (26 direcciones).
+_NEIGHBOURS_26 = np.array(
+    [(dx, dy, dz)
+     for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)
+     if (dx, dy, dz) != (0, 0, 0)],
+    dtype=float,
+)
+
+
+def _crop_reference(reference_image, mask):
+    """Rejilla (solo geometría) del primario recortada a la caja de `mask`.
+
+    Devuelve (imagen sitk de la caja, máscara local recortada). Remuestrear
+    solo esta caja es mucho más rápido que el volumen completo y da los mismos
+    valores en los vóxeles de la estructura.
+    """
+    zz, yy, xx = np.nonzero(mask)
+    lo = (int(xx.min()), int(yy.min()), int(zz.min()))
+    hi = (int(xx.max()) + 1, int(yy.max()) + 1, int(zz.max()) + 1)
+    size = [h - l for l, h in zip(lo, hi)]
+    crop = sitk.Image(size, sitk.sitkUInt8)
+    crop.SetSpacing(reference_image.GetSpacing())
+    crop.SetDirection(reference_image.GetDirection())
+    crop.SetOrigin(reference_image.TransformIndexToPhysicalPoint(lo))
+    local = np.asarray(mask, dtype=bool)[lo[2]:hi[2], lo[1]:hi[1], lo[0]:hi[0]]
+    return crop, local
+
+
+class _PlanSampler:
+    """Dosis física de un plan (Gy, rejilla nativa) remuestreable con error.
+
+    Con un error de registro t la matriz plan -> primario pasa a ser T(t)·M:
+    la dosis del plan queda desplazada +t sobre el CT primario. Se usa la
+    misma interpolación que el resto del programa (`rigid_resample`).
+    """
+
+    def __init__(self, plan):
+        images = plan["images"]
+        phys = _sum_dose_images(images)
+        factor = float(plan.get("factor") or 1.0)
+        if factor != 1.0:
+            phys = phys * factor
+        self.image = sitk.GetImageFromArray(phys.astype(np.float32))
+        self.image.CopyInformation(images[0])
+        self.role = plan.get("role", "primaria")
+        self.n = float(plan.get("n") or 0.0)
+        self.matrix = np.asarray(plan.get("matrix", np.eye(4)), dtype=float)
+
+    def sample(self, crop, local_mask, shift_mm):
+        """Dosis (Gy) en los vóxeles de `local_mask` con el error `shift_mm`."""
+        matrix = self.matrix
+        if np.any(shift_mm):
+            translation = np.eye(4)
+            translation[:3, 3] = np.asarray(shift_mm, dtype=float)
+            matrix = translation @ matrix
+        resampled = rigid_resample(self.image, matrix, crop, 0.0)
+        return sitk.GetArrayViewFromImage(resampled)[local_mask].astype(np.float32)
+
+
+class _StructureEvaluator:
+    """Dosis de una estructura (modo físico/BED/EQD2) para un juego de errores.
+
+    La contribución de la dosis primaria se calcula una sola vez; las de los
+    planes previos se recalculan para cada desplazamiento de su rol. Los DVH
+    se guardan en caché por desplazamiento (varias restricciones de la misma
+    estructura comparten las evaluaciones).
+    """
+
+    def __init__(self, mask, reference_image, samplers, mode, spacing_mm,
+                 ab_values=None, trf_values_by_role=None, inside_bbox=None):
+        mask = np.asarray(mask, dtype=bool)
+        self._crop, self._local = _crop_reference(reference_image, mask)
+        self._mode = mode
+        self._ab = ab_values
+        self._trf = trf_values_by_role or {}
+        self._inside_bbox = inside_bbox
+        self.volume_cc = structure_volume_cc(mask, spacing_mm)
+        self.voxel_count = int(self._local.sum())
+        self._fixed = np.zeros(self.voxel_count, dtype=np.float32)
+        self._moving = []
+        zero = np.zeros(3)
+        for sampler in samplers:
+            if mode != "physical" and sampler.n <= 0.0:
+                continue  # mismo criterio que compute_biological_dose
+            if sampler.role == "primaria":
+                phys = sampler.sample(self._crop, self._local, zero)
+                self._fixed += self._contribution(sampler, phys)
+            else:
+                self._moving.append(sampler)
+        self._cache = {}
+        self.evaluations = 0
+
+    def _contribution(self, sampler, phys):
+        if self._mode == "physical":
+            return phys
+        bed = bed_from_physical(phys, sampler.n, self._ab)
+        if sampler.role != "primaria":
+            trf = self._trf.get(sampler.role)
+            if trf is not None:
+                bed = bed * trf
+        return bed
+
+    def dvh(self, shifts):
+        """`StructureDVH` con los errores `shifts` ({rol: (x, y, z) mm})."""
+        key = tuple(sorted(
+            (role, tuple(np.round(np.asarray(t, dtype=float), 4)))
+            for role, t in shifts.items()
+        ))
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        total = self._fixed.copy()
+        zero = np.zeros(3)
+        for sampler in self._moving:
+            shift = shifts.get(sampler.role, zero)
+            phys = sampler.sample(self._crop, self._local, shift)
+            total += self._contribution(sampler, phys)
+        if self._mode == "eqd2":
+            eqd2 = eqd2_from_bed(total, self._ab)
+            if self._inside_bbox is not None:
+                eqd2 = np.where(self._inside_bbox, eqd2, 0.0)
+            total = eqd2
+        dvh = structure_dvh_from_values(total, self.volume_cc)
+        self._cache[key] = dvh
+        self.evaluations += 1
+        return dvh
+
+
+def _sphere_grid(radius, step):
+    """Puntos de una rejilla cúbica de paso `step` dentro de la esfera, más
+    las 26 direcciones de la rejilla llevadas a la superficie."""
+    n = int(np.floor(radius / step + 1e-9))
+    axis = step * np.arange(-n, n + 1, dtype=float)
+    grid = np.stack(np.meshgrid(axis, axis, axis, indexing="ij"), axis=-1).reshape(-1, 3)
+    grid = grid[np.linalg.norm(grid, axis=1) <= radius + 1e-6]
+    surface = _NEIGHBOURS_26 / np.linalg.norm(_NEIGHBOURS_26, axis=1)[:, None] * radius
+    points = np.concatenate([np.zeros((1, 3)), grid, surface])
+    _, keep = np.unique(np.round(points, 6), axis=0, return_index=True)
+    return points[np.sort(keep)]
+
+
+def _project_to_sphere(points, radius):
+    """Lleva a la superficie de la esfera los puntos que quedan fuera."""
+    norms = np.linalg.norm(points, axis=1)
+    scale = np.minimum(1.0, radius / np.maximum(norms, 1e-12))
+    return points * scale[:, None]
+
+
+def _constraint_score(constraint, dvh):
+    """(puntuación, resultado): cuanto mayor la puntuación, peor el caso.
+
+    Para límites máximos (≤) empeora al subir el valor; para mínimos (≥) al
+    bajar. Devuelve puntuación None si la restricción no se puede evaluar.
+    """
+    result = constraint.evaluate(dvh)
+    if not result.unit:
+        return None, result
+    score = result.actual if constraint.op == "max" else -result.actual
+    return float(score), result
+
+
+def _search_role_extreme(score_fn, shifts, role, radius):
+    """Busca el error de `role` que maximiza `score_fn` con los demás fijos.
+
+    Rejilla gruesa (paso radio/2 más la superficie) y después ascenso por
+    vecinos con pasos radio/5 y radio/10, siempre dentro de la esfera.
+    """
+    best_t = np.asarray(shifts[role], dtype=float)
+    best = score_fn(shifts)
+    tol = 1e-6
+
+    def score_at(t):
+        trial = dict(shifts)
+        trial[role] = t
+        return score_fn(trial)
+
+    for t in _sphere_grid(radius, radius / 2.0):
+        s = score_at(t)
+        if s > best + tol * max(1.0, abs(best)):
+            best, best_t = s, t
+    for step in (radius / 5.0, radius / 10.0):
+        for _ in range(50):
+            candidates = _project_to_sphere(best_t + step * _NEIGHBOURS_26, radius)
+            improved = False
+            for t in candidates:
+                s = score_at(t)
+                if s > best + tol * max(1.0, abs(best)):
+                    best, best_t, improved = s, t, True
+            if not improved:
+                break
+    return best_t, best
+
+
+def _search_extreme(score_fn, roles, radius):
+    """Errores {rol: (x, y, z)} que maximizan `score_fn` dentro de la esfera.
+
+    Con un solo plan previo es una búsqueda directa; con varios se alterna la
+    búsqueda de cada rol (con los demás fijos) hasta que nada cambia.
+    """
+    shifts = {role: np.zeros(3) for role in roles}
+    best = score_fn(shifts)
+    for _ in range(3 if len(roles) > 1 else 1):
+        changed = False
+        for role in roles:
+            t, s = _search_role_extreme(score_fn, shifts, role, radius)
+            if not np.allclose(t, shifts[role]):
+                changed = True
+            shifts[role] = t
+            best = s
+        if not changed:
+            break
+    return shifts, best
+
+
+def _role_trf_matrix(masks, role, trfs_by_role, background_trf_by_role, order, shape):
+    """Matriz TRF de un rol previo (misma prioridad que `compute_biological_dose`).
+
+    Devuelve None si el rol no tiene TRF (equivale a no penalizar).
+    """
+    if not trfs_by_role or role not in trfs_by_role:
+        return None
+    role_trfs = list(trfs_by_role[role])
+    role_trfs = role_trfs + [1.0] * (len(masks) - len(role_trfs))
+    bg = 1.0
+    if background_trf_by_role is not None:
+        bg = float(background_trf_by_role.get(role, 1.0))
+    return build_trf_matrix(shape, masks, role_trfs, bg, order)
+
+
+def registration_uncertainty(plan_groups, reference_image, masks, constraints,
+                             mode="physical", radius_mm=5.0, alpha_betas=None,
+                             order=None, background_ab=3.0, trfs_by_role=None,
+                             background_trf_by_role=None, mask_names=None,
+                             progress_cb=None):
+    """Peor caso de cada restricción con un error de registro de hasta `radius_mm`.
+
+    `plan_groups` tiene el mismo formato que en `compute_biological_dose`. Los
+    planes de rol "primaria" no se desplazan; cada rol previo (un CT previo con
+    su propia matriz) recibe su propio error de traslación. Con varios previos
+    se busca el peor caso combinado alternando la búsqueda de cada uno.
+
+    `constraints` es una lista de (índice de estructura, DVHConstraint) y
+    `mode` uno de "physical", "bed" o "eqd2" (la dosis total en ese modo).
+
+    Además del peor caso se busca el mejor (el error más favorable), para dar
+    el resultado como intervalo.
+
+    Devuelve una lista (mismo orden) de dicts con ``nominal``, ``worst`` y
+    ``best`` (ConstraintResult), ``delta`` y ``best_delta`` (diferencia con el
+    nominal), ``shifts`` y ``best_shifts`` ({rol: array (x, y, z) en mm,
+    coordenadas DICOM del paciente}), ``low``/``high`` (extremos del
+    intervalo) y ``evaluations``; o un dict con ``error`` si no se pudo
+    evaluar.
+    """
+    def report(frac, label):
+        if progress_cb is not None:
+            progress_cb(float(frac), str(label))
+
+    if mode not in UNCERTAINTY_MODES:
+        raise ValueError(f"Modo de dosis desconocido: {mode}")
+    radius = float(radius_mm)
+    if radius <= 0.0:
+        raise ValueError("El radio de incertidumbre debe ser mayor que 0 mm.")
+    plans = [p for p in plan_groups if p.get("images")]
+    roles = []
+    for plan in plans:
+        role = plan.get("role", "primaria")
+        if role != "primaria" and role not in roles:
+            roles.append(role)
+    if not roles:
+        raise ValueError(
+            "No hay dosis de planes previos registrados: el error de registro "
+            "solo afecta a las dosis que se mueven con la matriz del SRO."
+        )
+
+    report(1.0, "Preparando dosis de los planes...")
+    samplers = [_PlanSampler(p) for p in plans]
+    shape = tuple(reference_image.GetSize()[::-1])
+    spacing = reference_image.GetSpacing()
+
+    ab_full = None
+    bbox = None
+    trf_full_by_role = {}
+    if mode != "physical":
+        abs_list = list(alpha_betas or [])
+        abs_list = abs_list + [3.0] * (len(masks) - len(abs_list))
+        ab_full = build_alpha_beta_matrix(shape, masks, abs_list, background_ab, order)
+        trf_full_by_role = {
+            role: _role_trf_matrix(masks, role, trfs_by_role,
+                                   background_trf_by_role, order, shape)
+            for role in roles
+        }
+        if mode == "eqd2":
+            bbox = body_bounding_box(masks, mask_names or [], shape)
+
+    evaluators = {}
+    results = []
+    n_total = max(len(constraints), 1)
+    for k, (struct_idx, constraint) in enumerate(constraints):
+        label = f"Restricción {k + 1}/{n_total}"
+        report(2.0 + 96.0 * k / n_total, f"{label}: buscando el peor caso...")
+        if struct_idx is None or not (0 <= struct_idx < len(masks)):
+            results.append({"error": "Estructura no encontrada"})
+            continue
+        evaluator = evaluators.get(struct_idx)
+        if evaluator is None:
+            mask = np.asarray(masks[struct_idx], dtype=bool)
+            if mask.shape != shape or not mask.any():
+                results.append({"error": "Estructura vacía o fuera de la rejilla"})
+                continue
+            ab_values = ab_full[mask] if ab_full is not None else None
+            trf_values = {
+                role: (trf[mask] if trf is not None else None)
+                for role, trf in trf_full_by_role.items()
+            }
+            inside = None
+            if bbox is not None:
+                zz, yy, xx = np.nonzero(mask)
+                inside = (
+                    (zz >= bbox[0].start) & (zz < bbox[0].stop)
+                    & (yy >= bbox[1].start) & (yy < bbox[1].stop)
+                    & (xx >= bbox[2].start) & (xx < bbox[2].stop)
+                )
+            evaluator = _StructureEvaluator(
+                mask, reference_image, samplers, mode, spacing,
+                ab_values=ab_values, trf_values_by_role=trf_values, inside_bbox=inside,
+            )
+            evaluators[struct_idx] = evaluator
+
+        zero_shifts = {role: np.zeros(3) for role in roles}
+        nominal_score, nominal = _constraint_score(constraint, evaluator.dvh(zero_shifts))
+        if nominal_score is None:
+            results.append({"error": nominal.summary, "nominal": nominal})
+            continue
+
+        def score_fn(shifts, sign=1.0, constraint=constraint, evaluator=evaluator):
+            score, _ = _constraint_score(constraint, evaluator.dvh(shifts))
+            return float("-inf") if score is None else sign * score
+
+        report(2.0 + 96.0 * (k + 0.5) / n_total, f"{label}: buscando el mejor caso...")
+        worst_shifts, _ = _search_extreme(score_fn, roles, radius)
+        best_shifts, _ = _search_extreme(
+            lambda s, f=score_fn: f(s, sign=-1.0), roles, radius
+        )
+        _, worst = _constraint_score(constraint, evaluator.dvh(worst_shifts))
+        _, best = _constraint_score(constraint, evaluator.dvh(best_shifts))
+        results.append({
+            "nominal": nominal,
+            "worst": worst,
+            "best": best,
+            "delta": worst.actual - nominal.actual,
+            "best_delta": best.actual - nominal.actual,
+            "low": min(worst.actual, best.actual, nominal.actual),
+            "high": max(worst.actual, best.actual, nominal.actual),
+            "shifts": {r: np.asarray(t, dtype=float) for r, t in worst_shifts.items()},
+            "best_shifts": {r: np.asarray(t, dtype=float) for r, t in best_shifts.items()},
+            "evaluations": evaluator.evaluations,
+        })
+    report(100.0, "Listo.")
+    return results
