@@ -492,7 +492,9 @@ class StructurePanel(QWidget):
 
     Las filas se pueden reordenar arrastrándolas (drag & drop). El orden visual
     (de arriba a abajo) es la prioridad en los solapamientos de α/β: la
-    estructura más arriba gana el vóxel.
+    estructura más arriba gana el vóxel. El contorno externo del paciente
+    contiene a todas las demás, así que va siempre el último: por encima de un
+    órgano, su α/β y su TRF sustituirían a los del órgano.
     """
 
     structures_changed = Signal()
@@ -511,6 +513,7 @@ class StructurePanel(QWidget):
         self._active_role = "primaria"
         self._order = []           # orden visual: lista de índices de estructura
         self._names = []           # nombre de cada estructura, por índice
+        self._external = set()     # índices del contorno externo (siempre al final)
         self._background_ab = 3.0
         self._restoring_order = False  # True mientras set_state reordena filas
         self._build_ui()
@@ -545,11 +548,7 @@ class StructurePanel(QWidget):
         self._msg.setWordWrap(True)
         layout.addWidget(self._msg)
 
-        self._priority_notice = QLabel(
-            "Prioridad clínica: en zonas de solapamiento, la estructura "
-            "situada más arriba en esta lista impondrá su valor de α/β sobre "
-            "las inferiores al calcular la dosis biológica."
-        )
+        self._priority_notice = QLabel()
         self._priority_notice.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._priority_notice.setWordWrap(True)
         self._priority_notice.setStyleSheet(
@@ -688,6 +687,7 @@ class StructurePanel(QWidget):
         self._opacity = []
         self._alpha_betas = []
         self._names = []
+        self._external = set()
         self._trfs_by_role = {"primaria": [1.0] * 0}
         self._background_trf_by_role = {"primaria": 1.0}
         self._roles = ["primaria"]
@@ -697,15 +697,28 @@ class StructurePanel(QWidget):
         self._msg.show()
         self._priority_notice.hide()
 
-    def set_structures(self, names, colors):
-        """Rellena la lista con las estructuras cargadas (todas visibles, α/β 3)."""
+    def set_structures(self, names, colors, external=()):
+        """Rellena la lista con las estructuras cargadas (todas visibles, α/β 3).
+
+        ``external`` son los índices del contorno externo del paciente: se
+        colocan al final de la lista y ya no se mueven de ahí.
+        """
         self.clear()
         self._msg.hide()
-        self._priority_notice.show()
         self._names = [str(n) for n in names]
+        self._external = {int(i) for i in external}
+        notice = (
+            "Prioridad clínica: en zonas de solapamiento, la estructura "
+            "situada más arriba en esta lista impondrá su valor de α/β sobre "
+            "las inferiores al calcular la dosis biológica."
+        )
+        if self._external:
+            notice += " El contorno externo va siempre el último."
+        self._priority_notice.setText(notice)
+        self._priority_notice.show()
         for idx, (name, color) in enumerate(zip(names, colors)):
             self._add_row(idx, name, color)
-        self._rebuild_order()
+        self._apply_order(range(len(self._names)))
         self.structures_changed.emit()
 
     # ------------------------------------------------- estado persistente
@@ -837,6 +850,32 @@ class StructurePanel(QWidget):
         self.structures_changed.emit()
         return missing
 
+    def overridden_by_external(self, state):
+        """Estructuras cuyo α/β o TRF anulaba el contorno externo en ``state``.
+
+        Son las que el estado guardado tenía por debajo del contorno externo
+        con valores distintos de los suyos. Hay que llamarlo después de
+        ``set_state``, que ya lo ha llevado al final.
+        """
+        names = [str(x) for x in (state.get("names") or [])] or list(self._names)
+        order = [int(j) for j in state.get("order") or [] if int(j) < len(names)]
+        external = {self._names[i].lower() for i in self._external}
+
+        def values(j):
+            lists = [state.get("alpha_betas") or []]
+            lists += [v for role, v in (state.get("trfs_by_role") or {}).items()
+                      if role != "primaria"]
+            return [float(v[j]) for v in lists if j < len(v)]
+
+        affected = []
+        above = None
+        for j in order:
+            if names[j].lower() in external:
+                above = j if above is None else above
+            elif above is not None and values(j) != values(above):
+                affected.append(names[j])
+        return affected
+
     def _row_of(self, struct_idx):
         """Fila (posición visual) que ocupa la estructura ``struct_idx``."""
         for row in range(self._list.count()):
@@ -867,6 +906,7 @@ class StructurePanel(QWidget):
         ]
         desired = [idx for idx in order if idx in current]
         desired += [idx for idx in current if idx not in desired]
+        desired = self._external_last(desired)
         model = self._list.model()
         self._restoring_order = True
         try:
@@ -879,6 +919,11 @@ class StructurePanel(QWidget):
         finally:
             self._restoring_order = False
         self._rebuild_order()
+
+    def _external_last(self, order):
+        """El mismo orden, con el contorno externo al final."""
+        return ([i for i in order if i not in self._external]
+                + [i for i in order if i in self._external])
 
     def _sync_rows_from_state(self):
         """Vuelca los valores del estado en los widgets de cada fila."""
@@ -927,8 +972,15 @@ class StructurePanel(QWidget):
         color_btn = QPushButton()
         color_btn.setFixedSize(26, 22)
         color_btn.setToolTip("Cambiar el color de la estructura")
-        name_label = QLabel(name)
+        is_external = idx in self._external
+        name_label = QLabel(f"{name} (contorno externo)" if is_external else name)
         name_label.setWordWrap(True)
+        if is_external:
+            name_label.setToolTip(
+                "Contorno externo del paciente, según el tipo EXTERNAL del "
+                "RTSTRUCT. Va siempre el último: su α/β y su TRF solo se usan "
+                "donde no hay otra estructura."
+            )
         ab_spin = QDoubleSpinBox()
         ab_spin.setRange(0.1, 30.0)
         ab_spin.setDecimals(1)
@@ -979,6 +1031,8 @@ class StructurePanel(QWidget):
 
         item = QListWidgetItem()
         item.setSizeHint(row.sizeHint())
+        if is_external:
+            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsDragEnabled)
         self._list.addItem(item)
         self._list.setItemWidget(item, row)
         self._visible.append(True)
@@ -990,21 +1044,30 @@ class StructurePanel(QWidget):
             self._trfs_by_role[role].append(1.0)
 
     def _rebuild_order(self):
-        """Reconstruye el orden visual leyendo el índice de cada fila."""
-        self._order = []
+        """Reconstruye el orden visual leyendo el índice de cada fila.
+
+        El contorno externo cuenta siempre como el último, aunque su fila
+        todavía no lo esté (ver ``_on_rows_moved``).
+        """
+        order = []
         for i in range(self._list.count()):
             item = self._list.item(i)
             widget = self._list.itemWidget(item)
             if widget is not None:
-                self._order.append(widget.struct_idx)
+                order.append(widget.struct_idx)
             else:
-                self._order.append(i)
+                order.append(i)
+        self._order = self._external_last(order)
 
     def _on_rows_moved(self, *args):
         if self._restoring_order:
             # set_state reordena fila a fila y emite las señales una sola vez al final.
             return
         self._rebuild_order()
+        # Si se ha soltado una fila por debajo del contorno externo, este vuelve
+        # al final. Se hace al terminar el arrastre: mover filas mientras Qt
+        # todavía lo está procesando no es seguro.
+        QTimer.singleShot(0, lambda: self._apply_order(self._order))
         self.structures_reordered.emit(self._order)
         self.structures_changed.emit()
 
@@ -2063,7 +2126,6 @@ class _BioComputeWorker(QObject):
                 trfs_by_role=snapshot.get("trfs_by_role"),
                 background_trf_by_role=snapshot.get("background_trf_by_role"),
                 progress_cb=self.progress.emit,
-                mask_names=snapshot.get("mask_names"),
             )
             phys_result = ip.accumulate_physical_dose(
                 snapshot["plan_groups"], snapshot["reference_image"]
@@ -2098,7 +2160,6 @@ class _UncertaintyWorker(QObject):
                 background_ab=snapshot["background_ab"],
                 trfs_by_role=snapshot.get("trfs_by_role"),
                 background_trf_by_role=snapshot.get("background_trf_by_role"),
-                mask_names=snapshot.get("mask_names"),
                 progress_cb=self.progress.emit,
             )
             self.finished.emit({
@@ -3325,13 +3386,16 @@ class MainWindow(QMainWindow):
         Las fracciones y prescripciones editadas a mano (``plans``) se
         reaplican a sus planes y se repuebla la pestaña "Plan / Fraccionamiento".
 
-        Devuelve ``{"structures": [...], "plans": [...]}`` con lo guardado que
-        no existe en los datos actuales.
+        Devuelve ``{"structures": [...], "plans": [...], "overridden": [...]}``:
+        lo guardado que no existe en los datos actuales y las estructuras cuyos
+        parámetros anulaba el contorno externo.
         """
         missing = []
+        overridden = []
         structures = data.get("structures")
         if isinstance(structures, dict):
             missing = self._structure_panel.set_state(structures) or []
+            overridden = self._structure_panel.overridden_by_external(structures)
         missing_plans = []
         if data.get("plans"):
             missing_plans = self._restore_plans(data.get("plans"))
@@ -3351,7 +3415,7 @@ class MainWindow(QMainWindow):
         panel._rebuild_list()
         # Forzar la evaluación de las restricciones recién cargadas.
         panel.request_evaluate.emit()
-        return {"structures": missing, "plans": missing_plans}
+        return {"structures": missing, "plans": missing_plans, "overridden": overridden}
 
     def _load_project(self):
         """Carga un proyecto JSON y lo aplica con degradación elegante.
@@ -3606,9 +3670,17 @@ class MainWindow(QMainWindow):
                     "encuentran (se usan los valores del RTPLAN):\n"
                     + "\n".join(f"- {n}" for n in missing["plans"])
                 )
+            if missing.get("overridden"):
+                parts.append(
+                    "El proyecto se guardó con el contorno externo por encima de "
+                    "estas estructuras, así que su α/β y su TRF no se aplicaban. "
+                    "Ahora el contorno externo va siempre el último y su BED/EQD2 "
+                    "puede cambiar respecto a los resultados anteriores:\n"
+                    + "\n".join(f"- {n}" for n in missing["overridden"])
+                )
             if from_project and parts:
                 QMessageBox.warning(
-                    self, "Datos del proyecto no aplicados", "\n\n".join(parts)
+                    self, "Cambios respecto al proyecto guardado", "\n\n".join(parts)
                 )
             data_warnings = self._data_warnings()
             if data_warnings:
@@ -3658,7 +3730,10 @@ class MainWindow(QMainWindow):
             return
         try:
             self._structures = ip.RTStructureSet(path, self._prim)
-            self._structure_panel.set_structures(self._structures.names, self._structures.colors)
+            self._structure_panel.set_structures(
+                self._structures.names, self._structures.colors,
+                external=self._structures.external_indices,
+            )
             self._constraint_panel.set_structures(self._structures.names)
             self.statusBar().showMessage(
                 f"Registro listo. Estructuras: {os.path.basename(path)} ({self._structures.count})."
@@ -4286,7 +4361,6 @@ class MainWindow(QMainWindow):
         pero el worker solo las lee.
         """
         masks = list(self._structures.masks) if self._structures is not None else []
-        mask_names = list(self._structures.names) if self._structures is not None else []
         alpha_betas = self._structure_panel.alpha_betas()
         alpha_betas = alpha_betas + [3.0] * (len(masks) - len(alpha_betas))
         trfs_by_role = self._structure_panel.trfs_by_role()
@@ -4304,7 +4378,6 @@ class MainWindow(QMainWindow):
             ],
             "reference_image": self._prim.image,
             "masks": masks,
-            "mask_names": mask_names,
             "alpha_betas": alpha_betas,
             "trfs_by_role": trfs_by_role,
             "background_trf_by_role": bg_trfs_by_role,
@@ -4413,6 +4486,7 @@ class MainWindow(QMainWindow):
         warnings = []
         warnings += ip.dose_summation_warnings(self._dose_records)
         warnings += ip.dose_units_warnings(self._dose_records)
+        warnings += ip.external_contour_warnings(self._structures)
         skipped = getattr(self, "_dose_skipped_lines", None) or []
         if skipped:
             warnings.append(
