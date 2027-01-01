@@ -956,6 +956,87 @@ def series_patient_id(folder, info):
 
 
 # ---------------------------------------------------------------------------
+# Tratamientos que no se pueden separar (esto sí impide registrar).
+# ---------------------------------------------------------------------------
+
+def same_folder(a, b):
+    """True si dos rutas llevan a la misma carpeta, aunque se escriban distinto."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return (os.path.normcase(os.path.realpath(a))
+                == os.path.normcase(os.path.realpath(b)))
+
+
+def _dose_identifiers(folder):
+    """[(archivo, UID del RTPLAN, UID del RTDOSE)] de los RTDOSE de una carpeta."""
+    out = []
+    for path in find_dose_files(folder):
+        try:
+            ds = pydicom.dcmread(path, force=True, stop_before_pixels=True)
+        except Exception:  # noqa: BLE001 - archivo no legible, se ignora
+            continue
+        plan = next(
+            (str(ref.get("ReferencedSOPInstanceUID", ""))
+             for ref in ds.get("ReferencedRTPlanSequence") or []), "")
+        out.append((os.path.basename(path), plan, str(ds.get("SOPInstanceUID", ""))))
+    return out
+
+
+def repeated_treatment_error(treatments):
+    """Por qué dos tratamientos no se pueden separar ("" si no hay problema).
+
+    `treatments` es una lista de (nombre, carpeta) con el CT primario en primer
+    lugar. Cada dosis se asigna a un tratamiento según la carpeta en la que
+    está, así que con la misma carpeta, o con el mismo plan copiado en dos, el
+    programa no sabría qué dosis mover con cada matriz y la suma saldría mal
+    con apariencia normal.
+    """
+    for i, (name_a, folder_a) in enumerate(treatments):
+        for name_b, folder_b in treatments[i + 1:]:
+            if not same_folder(folder_a, folder_b):
+                continue
+            if i == 0:
+                fix = (
+                    "• Si todos los planes están calculados sobre el mismo CT, marca "
+                    "«Modo un solo CT (Planes sobre la misma imagen)».\n"
+                    "• Si en esa carpeta hay dos tratamientos con CT distintos, separa "
+                    "los archivos de cada uno en su propia carpeta."
+                )
+            else:
+                fix = (
+                    "• Si son planes del mismo tratamiento anterior, deja un solo CT "
+                    "previo: el programa suma todos los planes de su carpeta.\n"
+                    "• Si son tratamientos distintos, separa los archivos de cada uno "
+                    "en su propia carpeta, con su CT."
+                )
+            return (
+                f"{name_a} y {name_b} apuntan a la misma carpeta:\n{folder_a}\n\n"
+                "Así no se puede saber qué dosis es de cada tratamiento, y no se ha "
+                f"registrado nada.\n\n{fix}"
+            )
+    seen = {}   # UID -> (tratamiento, archivo)
+    for name, folder in treatments:
+        own = {}
+        for file_name, plan_uid, dose_uid in _dose_identifiers(folder):
+            for uid in (plan_uid, dose_uid):
+                if uid:
+                    own.setdefault(uid, (name, file_name))
+        for uid, (_, file_name) in own.items():
+            if uid in seen:
+                other, other_file = seen[uid]
+                return (
+                    "La dosis de un mismo plan está en dos tratamientos:\n"
+                    f"• {other}: {other_file}\n• {name}: {file_name}\n\n"
+                    "Se sumaría dos veces y se movería con una matriz que no le "
+                    "corresponde, así que no se ha registrado nada.\n\n"
+                    "Deja en cada carpeta solo los archivos de su tratamiento."
+                )
+        seen.update(own)
+    return ""
+
+
+# ---------------------------------------------------------------------------
 # Comprobaciones de los datos antes de sumar (solo avisan, nunca bloquean).
 # ---------------------------------------------------------------------------
 

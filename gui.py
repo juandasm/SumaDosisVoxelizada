@@ -3590,6 +3590,16 @@ class MainWindow(QMainWindow):
             )
             return False
 
+        if not single_ct:
+            error = ip.repeated_treatment_error(
+                [("CT primario", self._prim_folder)]
+                + [(e["name"], e["folder"]) for e in self._previous_inputs]
+            )
+            if error:
+                QMessageBox.critical(self, "Tratamientos repetidos", error)
+                self.statusBar().showMessage("Registro cancelado: tratamientos repetidos.")
+                return False
+
         from_project = self._pending_project_state is not None
         carry = self._pending_project_state if from_project else self._current_user_state()
 
