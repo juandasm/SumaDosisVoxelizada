@@ -1582,6 +1582,103 @@ def compute_biological_dose(plan_groups, reference_image, masks, alpha_betas, or
     }
 
 
+def biological_parameters(plan_groups, alpha_betas, background_ab, trfs_by_role,
+                          background_trf_by_role, order):
+    """Todo lo que cambia la BED/EQD2, en un dict que se puede comparar.
+
+    El TRF del plan primario no entra porque está fijado a 1.
+    """
+    def number(v):
+        return round(float(v), 4)
+
+    return {
+        "plans": [
+            (str(g.get("uid", "")), g.get("role", "primaria"),
+             int(g.get("n") or 0), number(g.get("factor") or 1.0))
+            for g in plan_groups if g.get("images")
+        ],
+        "alpha_betas": [number(v) for v in alpha_betas],
+        "background_ab": number(background_ab),
+        "trfs": {role: [number(v) for v in values]
+                 for role, values in trfs_by_role.items() if role != "primaria"},
+        "background_trfs": {role: number(v)
+                            for role, v in background_trf_by_role.items()
+                            if role != "primaria"},
+        "order": [int(i) for i in order],
+    }
+
+
+def biological_changes(old, new, names):
+    """Lista legible de lo que ha cambiado entre dos `biological_parameters`.
+
+    `names` son los nombres de las estructuras. Lista vacía si nada cambia la
+    BED/EQD2.
+    """
+    changes = []
+
+    def name(i):
+        return names[i] if i < len(names) else f"estructura {i + 1}"
+
+    def compare(label, a, b, unit=""):
+        if a != b:
+            changes.append(f"{label} ({a:g} → {b:g}{unit})")
+
+    for i, (a, b) in enumerate(zip(old["alpha_betas"], new["alpha_betas"])):
+        compare(f"α/β de {name(i)}", a, b, " Gy")
+    compare("α/β de fondo", old["background_ab"], new["background_ab"], " Gy")
+    for role, values in new["trfs"].items():
+        before = old["trfs"].get(role, [1.0] * len(values))
+        for i, (a, b) in enumerate(zip(before, values)):
+            compare(f"TRF de {name(i)} en {role}", a, b)
+    for role, b in new["background_trfs"].items():
+        compare(f"TRF de fondo en {role}", old["background_trfs"].get(role, 1.0), b)
+    for (_, role, n_a, f_a), (_, _, n_b, f_b) in zip(old["plans"], new["plans"]):
+        compare(f"fracciones del {plan_label(role).lower()}"
+                if role == "primaria" else f"fracciones de {role}", n_a, n_b)
+        compare(f"escala de dosis de {role_label(role)}", f_a, f_b)
+    if old["order"] != new["order"]:
+        changes.append("orden de prioridad de las estructuras")
+    if not changes and old != new:
+        changes.append("datos de los planes o de las estructuras")
+    return changes
+
+
+def dose_scope(view, plans):
+    """Qué dosis se está evaluando: (texto, ¿es toda la acumulada?, detalle).
+
+    `view` es "sum" o el rol de un plan suelto. `plans` es una lista de (rol,
+    ¿entra?) con cada plan cargado, en el orden en que se quieren nombrar: en
+    BED y EQD2 no entran los que no tienen número de fracciones.
+    """
+    def text(role):
+        return "plan primario" if role == "primaria" else str(role)
+
+    def the(role):
+        return "el plan primario" if role == "primaria" else str(role)
+
+    counted = {}        # rol -> [¿entra?, ...] de sus planes
+    for role, enters in plans:
+        counted.setdefault(role, []).append(bool(enters))
+    inside = [r for r, flags in counted.items() if any(flags)]
+    left_out = [the(r) if not any(flags) else f"parte de {the(r)}".replace("de el", "del")
+                for r, flags in counted.items() if not all(flags)]
+    note = f"No incluye {', '.join(left_out)} (sin número de fracciones)." if left_out else ""
+    if view in (None, "sum"):
+        names = " + ".join(text(r) for r in inside)
+        if left_out:
+            return f"Suma incompleta ({names or 'ningún plan'})", False, note
+        if len(inside) == 1:
+            return f"Suma total (solo hay {names})", True, ""
+        return f"Suma total ({names})", True, ""
+    others = [the(r) for r in counted if r != view]
+    if not others and not left_out:
+        return f"{text(view)[0].upper()}{text(view)[1:]} (único plan cargado)", True, ""
+    detail = f"No es la dosis acumulada: falta {', '.join(others)}." if others else ""
+    if not all(counted.get(view, [True])):
+        detail = f"{detail} A este plan le faltan dosis sin número de fracciones.".strip()
+    return f"Solo {text(view)}", False, detail
+
+
 def _jet_colormap(n=256):
     """Tabla de colores 'jet' (azul -> cian -> verde -> amarillo -> rojo)."""
     x = np.arange(n) / max(n - 1, 1)

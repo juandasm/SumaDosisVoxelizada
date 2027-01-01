@@ -17,6 +17,7 @@ Funcionalidades de interacción:
 """
 
 import ctypes
+import html
 import io
 import json
 import os
@@ -74,6 +75,16 @@ import image_processing as ip
 
 # Carpeta de ejemplo usada como directorio inicial de los diálogos, si existe.
 DEFAULT_DIR = "Imágenes y objeto de registro espacial"
+
+# Recuadro neutro (información) y ámbar (hay algo que revisar o recalcular).
+_INFO_STYLE = (
+    "background-color: #E8EAF6; color: #4E597A; border: 1px solid #9AA4B8;"
+    " border-radius: 4px; padding: 6px;"
+)
+_ALERT_STYLE = (
+    "background-color: #FFE082; color: #5D3A00; border: 2px solid #F57C00;"
+    " border-radius: 4px; padding: 6px;"
+)
 
 # Celda de la matriz 2x2 que ocupa cada orientación (fila, columna).
 _PANEL_POSITIONS = {
@@ -500,6 +511,8 @@ class StructurePanel(QWidget):
     structures_changed = Signal()
     structures_reordered = Signal(object)   # lista de índices (orden visual)
     background_ab_changed = Signal(float)
+    # Ha cambiado algo que interviene en la BED/EQD2 (α/β, TRF o prioridad).
+    bio_params_changed = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -667,6 +680,7 @@ class StructurePanel(QWidget):
     def _on_bg_ab_changed(self, value):
         self._background_ab = float(value)
         self.background_ab_changed.emit(self._background_ab)
+        self.bio_params_changed.emit()
 
     def background_ab(self):
         return self._background_ab
@@ -758,7 +772,8 @@ class StructurePanel(QWidget):
 
         Reordena las filas según ``order``, vuelca los valores en los widgets
         de cada fila (checkbox, color, slider, α/β), repuebla el combo de plan
-        TRF y emite ``structures_reordered`` y ``structures_changed``.
+        TRF y emite ``structures_reordered``, ``structures_changed`` y
+        ``bio_params_changed``.
 
         Devuelve la lista de estructuras guardadas que no existen en el
         RTSTRUCT actual (sus valores no se han podido aplicar).
@@ -848,6 +863,7 @@ class StructurePanel(QWidget):
 
         self.structures_reordered.emit(list(self._order))
         self.structures_changed.emit()
+        self.bio_params_changed.emit()
         return missing
 
     def overridden_by_external(self, state):
@@ -1070,6 +1086,7 @@ class StructurePanel(QWidget):
         QTimer.singleShot(0, lambda: self._apply_order(self._order))
         self.structures_reordered.emit(self._order)
         self.structures_changed.emit()
+        self.bio_params_changed.emit()
 
     @staticmethod
     def _apply_swatch(button, color):
@@ -1122,6 +1139,7 @@ class StructurePanel(QWidget):
     def _on_ab_changed(self, idx, value):
         self._alpha_betas[idx] = float(value)
         self.structures_changed.emit()
+        self.bio_params_changed.emit()
 
     def _on_trf_changed(self, idx, value):
         trfs = self._trfs_by_role.setdefault(
@@ -1130,9 +1148,11 @@ class StructurePanel(QWidget):
             trfs.append(1.0)
         trfs[idx] = float(value)
         self.structures_changed.emit()
+        self.bio_params_changed.emit()
 
     def _on_bg_trf_changed(self, value):
         self._background_trf_by_role[self._active_role] = float(value)
+        self.bio_params_changed.emit()
 
     def _on_color_clicked(self, idx):
         chosen = QColorDialog.getColor(QColor(*self._colors[idx]), self, "Color de la estructura")
@@ -1189,8 +1209,9 @@ class DVHWidget(QWidget):
         self._plot.installEventFilter(self)
         self._plot.getViewBox().scene().sigMouseMoved.connect(self._on_mouse_moved)
 
-        title = QLabel("DVH (dosis-volumen)")
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._title = QLabel("DVH (dosis-volumen)")
+        self._title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._title.setWordWrap(True)
         self._msg = QLabel("Selecciona estructuras para calcular el DVH.")
         self._msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._msg.setWordWrap(True)
@@ -1198,7 +1219,7 @@ class DVHWidget(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(4)
-        layout.addWidget(title)
+        layout.addWidget(self._title)
         layout.addWidget(self._msg)
         layout.addWidget(self._plot, 1)
 
@@ -1216,6 +1237,10 @@ class DVHWidget(QWidget):
                 self._dragging = False
                 return False
         return super().eventFilter(obj, event)
+
+    def set_dose_label(self, text):
+        """Indica en el título de qué dosis son las curvas ("" si no hay)."""
+        self._title.setText(f"DVH: {text}" if text else "DVH (dosis-volumen)")
 
     def show_message(self, text):
         """Muestra un aviso y oculta la gráfica."""
@@ -1481,6 +1506,10 @@ class ConstraintPanel(QWidget):
         layout.addWidget(unc_box)
 
         # --- Lista de restricciones y resultados ---------------------------
+        self._lbl_dose = QLabel()
+        self._lbl_dose.setWordWrap(True)
+        self._lbl_dose.hide()
+        layout.addWidget(self._lbl_dose)
         self._msg = QLabel("Añade restricciones para evaluar el cumplimiento del plan.")
         self._msg.setWordWrap(True)
         layout.addWidget(self._msg)
@@ -1598,6 +1627,17 @@ class ConstraintPanel(QWidget):
     def set_dose_context(self, mode, is_sum):
         """Modo de dosis visible y si se ve la suma total (no un plan suelto)."""
         self._dose_context = (mode, bool(is_sum))
+
+    def set_dose_label(self, text, alert=False):
+        """Dosis con la que se evalúan las restricciones ("" si no hay).
+
+        ``alert`` la resalta: no es toda la dosis acumulada o no está al día.
+        """
+        style = f"QLabel {{ {_ALERT_STYLE if alert else _INFO_STYLE} }}"
+        if self._lbl_dose.styleSheet() != style:
+            self._lbl_dose.setStyleSheet(style)
+        self._lbl_dose.setText(text)
+        self._lbl_dose.setVisible(bool(text))
 
     def set_uncertainty_busy(self, busy):
         """Bloquea el botón y muestra la barra de progreso durante el cálculo."""
@@ -2134,6 +2174,7 @@ class _BioComputeWorker(QObject):
             result["phys_by_role"] = phys_result["by_role"]
             result["auto_switch"] = bool(snapshot.get("auto_switch"))
             result["generation"] = snapshot.get("generation")
+            result["parameters"] = snapshot.get("parameters")
             self.finished.emit(result)
         except Exception as exc:  # noqa: BLE001 - se notifica a la GUI
             self.error.emit(str(exc))
@@ -2210,6 +2251,7 @@ class MainWindow(QMainWindow):
         self._bio_running = False    # recálculo en curso
         self._bio_pending = False    # hubo ediciones durante el cálculo (relanzar)
         self._bio_generation = 0     # cambia con cada carga de dosis (descarta resultados viejos)
+        self._bio_parameters = None  # α/β, TRF, N y orden con los que se calculó la BED/EQD2
         self._load_warnings = []     # avisos sobre los datos cargados (tipo de dosis, paciente...)
         self._dose_records = []      # datos de cada RTDOSE sumado (para las comprobaciones)
         self._rtplan_paths = []      # RTPLAN encontrados en las carpetas
@@ -2653,6 +2695,7 @@ class MainWindow(QMainWindow):
         # Pestaña 1: Estructuras (selección, visibilidad, color y opacidad).
         self._structure_panel = StructurePanel()
         self._structure_panel.structures_changed.connect(self._on_structures_changed)
+        self._structure_panel.bio_params_changed.connect(self._update_dose_labels)
         self._tabs.addTab(self._structure_panel, "Estructuras")
 
         # Pestaña 2: Plan / Fraccionamiento (N y prescripción editables).
@@ -2917,6 +2960,7 @@ class MainWindow(QMainWindow):
             def on_n_changed(value, group=group, update_marks=update_marks):
                 group["n"] = int(value)
                 update_marks()
+                self._update_dose_labels()
 
             def on_rx_changed(value, group=group, update_marks=update_marks):
                 group["prescription"] = float(value)
@@ -2946,7 +2990,8 @@ class MainWindow(QMainWindow):
         Las vistas ocupan tres celdas (arriba-izquierda, arriba-derecha y
         abajo-izquierda); la celda abajo-derecha aloja el histograma dosis-
         volumen (DVH). La matriz vive en una página de un QStackedWidget; la
-        segunda página muestra una única vista maximizada.
+        segunda página muestra una única vista maximizada. Encima de las dos va
+        el aviso de dosis sin actualizar.
         """
         self._panels = {o: OrientationPanel(o.capitalize()) for o in ip.ORIENTATIONS}
         for orientation, panel in self._panels.items():
@@ -2999,7 +3044,32 @@ class MainWindow(QMainWindow):
         stack.addWidget(grid_container)
         stack.addWidget(self._maximized_container)
         self._view_stack = stack
-        return stack
+
+        self._stale_banner = QFrame()
+        self._stale_banner.setObjectName("staleBanner")
+        self._stale_banner.setStyleSheet(
+            f"QFrame#staleBanner {{ {_ALERT_STYLE} }}"
+            " QFrame#staleBanner QLabel { color: #5D3A00; }"
+        )
+        banner_layout = QHBoxLayout(self._stale_banner)
+        banner_layout.setContentsMargins(8, 4, 8, 4)
+        self._lbl_stale = QLabel()
+        self._lbl_stale.setWordWrap(True)
+        banner_layout.addWidget(self._lbl_stale, 1)
+        self._btn_stale = QPushButton("Recalcular")
+        self._btn_stale.setObjectName("primaryBtn")
+        self._btn_stale.setMinimumWidth(120)
+        self._btn_stale.clicked.connect(self._start_bio_compute)
+        banner_layout.addWidget(self._btn_stale)
+        self._stale_banner.hide()
+
+        views = QWidget()
+        views_layout = QVBoxLayout(views)
+        views_layout.setContentsMargins(0, 0, 0, 0)
+        views_layout.setSpacing(0)
+        views_layout.addWidget(self._stale_banner)
+        views_layout.addWidget(stack, 1)
+        return views
 
     def eventFilter(self, obj, event):
         if event.type() == QEvent.Type.MouseButtonPress:
@@ -3777,6 +3847,7 @@ class MainWindow(QMainWindow):
         self._rtplan_paths = []
         self._dose_skipped_lines = []
         self._bio_mode = "physical"
+        self._bio_parameters = None
         self._set_bio_status_mode()
         for r in (getattr(self, "_radio_bed", None), getattr(self, "_radio_eqd2", None)):
             if r is not None:
@@ -4242,6 +4313,116 @@ class MainWindow(QMainWindow):
             return self._dose_eqd2_by_role.get(target)
         return self._dose_sum_by_role.get(target)
 
+    def _dose_scope(self):
+        """(texto, ¿es toda la dosis acumulada?, detalle) de la dosis que se ve."""
+        if self._dose_sum is None or self._dose_sum.count == 0:
+            return "sin dosis", True, ""
+        if self._bio_mode == "physical" or self._bio_parameters is None:
+            plans = [(g.get("role", "primaria"), True) for g in self._plan_groups]
+        else:
+            # Con las fracciones del último cálculo, no con las que se estén editando.
+            plans = [(role, n > 0) for _, role, n, _ in self._bio_parameters["plans"]]
+        combo = self._combo_dose_view
+        position = {combo.itemData(i): i for i in range(combo.count())}
+        plans.sort(key=lambda p: position.get(p[0], len(position)))
+        return ip.dose_scope(combo.currentData(), plans)
+
+    def _mode_name(self):
+        """Nombre corto del modo de dosis visible: física, BED o EQD2."""
+        return {"bed": "BED", "eqd2": "EQD2"}.get(self._bio_mode, "física")
+
+    def _dose_file_tag(self):
+        """Dosis visible en forma de nombre de archivo ("suma_total", "Previo_1"...)."""
+        view = self._combo_dose_view.currentData()
+        if view in (None, "sum"):
+            return "suma_total"
+        return "plan_primario" if view == "primaria" else str(view).replace(" ", "_")
+
+    def _current_bio_parameters(self):
+        """α/β, TRF, N y orden actuales, comparables con los del último cálculo."""
+        panel = self._structure_panel
+        return ip.biological_parameters(
+            self._plan_groups, panel.alpha_betas(), panel.background_ab(),
+            panel.trfs_by_role(), panel.background_trfs_by_role(), panel.order(),
+        )
+
+    def _stale_changes(self):
+        """Cambios que la BED/EQD2 que se está viendo todavía no recoge.
+
+        Lista vacía si está al día o si se ve la dosis física, que no depende
+        de ninguno de esos parámetros.
+        """
+        if self._bio_mode == "physical" or self._bio_parameters is None:
+            return []
+        names = self._structures.names if self._structures is not None else []
+        return ip.biological_changes(
+            self._bio_parameters, self._current_bio_parameters(), names
+        )
+
+    def _update_dose_labels(self):
+        """Actualiza los textos que dicen qué dosis se ve y si está al día."""
+        has_dose = self._dose_sum is not None and self._dose_sum.count > 0
+        changes = self._stale_changes()
+        mode = self._mode_name()
+        scope, is_total, detail = self._dose_scope() if has_dose else ("", True, "")
+
+        if changes:
+            shown = "; ".join(changes[:3])
+            if len(changes) > 3:
+                shown += f"; y {len(changes) - 3} más"
+            self._lbl_stale.setText(
+                f"<b>⚠ Dosis sin actualizar.</b> La {mode} que se ve es anterior a "
+                f"estos cambios: {html.escape(shown)}."
+            )
+            if self._stale_banner.isHidden():
+                self.statusBar().clearMessage()   # decía "Dosis biológica recalculada"
+        self._stale_banner.setVisible(bool(changes))
+        self._btn_stale.setEnabled(not self._bio_running)
+        self._set_bio_status_mode()
+
+        label = f"{mode} · {scope}" if has_dose else ""
+        title = f"dosis {label}" if label and self._bio_mode == "physical" else label
+        self._dvh_panel.set_dose_label(
+            f"{title} · SIN ACTUALIZAR" if changes else title
+        )
+        text = f"Dosis evaluada: <b>{label}</b>." if label else ""
+        if label and detail:
+            text += f" {detail}"
+        if changes:
+            text += (" <b>⚠ Sin actualizar:</b> los resultados son anteriores a los "
+                     "últimos cambios. Recalcula antes de usarlos.")
+        self._constraint_panel.set_dose_label(text, alert=bool(changes) or not is_total)
+
+    def _require_current_dose(self, title, action):
+        """True si la dosis visible está al día; si no, ofrece recalcularla.
+
+        ``action`` completa la frase "No se puede ...".
+        """
+        changes = self._stale_changes()
+        if not changes:
+            return True
+        text = (
+            f"No se puede {action}: la {self._mode_name()} que se ve es anterior a "
+            "estos cambios:\n" + "\n".join(f"- {c}" for c in changes)
+        )
+        if self._bio_running:
+            QMessageBox.information(
+                self, title, f"{text}\n\nSe está recalculando: espera a que termine."
+            )
+            return False
+        if self._confirm(title, text, "Recalcular ahora"):
+            self._start_bio_compute()
+        return False
+
+    def _confirm(self, title, text, accept):
+        """Diálogo de aviso con los botones ``accept`` y "Cancelar"."""
+        box = QMessageBox(QMessageBox.Icon.Warning, title, text, parent=self)
+        yes = box.addButton(accept, QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Cancelar", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(yes)
+        box.exec()
+        return box.clickedButton() is yes
+
     def _on_structures_changed(self):
         """Cualquier cambio del panel de estructuras redibuja las vistas."""
         if self._prim is not None:
@@ -4284,6 +4465,7 @@ class MainWindow(QMainWindow):
         """Re-evalúa las restricciones con los DVH en caché."""
         target = self._combo_dose_view.currentData()
         self._constraint_panel.set_dose_context(self._bio_mode, target in (None, "sum"))
+        self._update_dose_labels()
         self._constraint_panel.evaluate(self._dvh_data)
 
     # --------------------------------------------------- dosis biológica
@@ -4294,7 +4476,12 @@ class MainWindow(QMainWindow):
             "bed": "Dosis BED (Gy)",
             "eqd2": "Dosis EQD2 (Gy)",
         }
-        self._lbl_bio_status.setText(f"Modo: {labels.get(self._bio_mode, '—')}")
+        if self._bio_running:
+            return   # la etiqueta muestra el progreso del cálculo
+        text = f"Modo: {labels.get(self._bio_mode, '—')}"
+        if self._stale_changes():
+            text += " · sin actualizar"
+        self._lbl_bio_status.setText(text)
 
     def _on_bio_mode_selected(self, button):
         """Cambia entre dosis Física / BED / EQD2 (vistas, DVH y restricciones)."""
@@ -4395,11 +4582,13 @@ class MainWindow(QMainWindow):
             "background_ab": self._structure_panel.background_ab(),
             "auto_switch": bool(auto_switch),
             "generation": self._bio_generation,
+            "parameters": self._current_bio_parameters(),
         }
 
     def _set_bio_busy(self, busy):
         """Deshabilita el botón de recálculo mientras se trabaja."""
         self._btn_bio_compute.setEnabled(not busy)
+        self._btn_stale.setEnabled(not busy)
         self._progress_bio.setVisible(busy)
         if busy:
             self._progress_bio.setValue(0)
@@ -4441,6 +4630,9 @@ class MainWindow(QMainWindow):
             role: ip.DoseArrayView(arr)
             for role, arr in (result.get("phys_by_role") or {}).items()
         }
+        # Con qué parámetros se ha calculado: si se editaron mientras tanto, el
+        # resultado ya nace sin actualizar y el aviso sigue a la vista.
+        self._bio_parameters = result.get("parameters")
         self._radio_bed.setEnabled(True)
         self._radio_eqd2.setEnabled(True)
         if result.get("auto_switch") and self._bio_mode != "eqd2":
@@ -4574,6 +4766,8 @@ class MainWindow(QMainWindow):
                 self, title,
                 "Añade primero restricciones: el peor caso se busca para cada una.",
             )
+            return
+        if not self._require_current_dose(title, "calcular el peor caso"):
             return
         mode = self._bio_mode
         if (mode == "bed" and self._dose_bed is None) or (
@@ -4726,11 +4920,19 @@ class MainWindow(QMainWindow):
         from reportlab.graphics.shapes import Circle, Drawing, Line, PolyLine
         from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 
+        if not self._require_current_dose("Informe QA", "exportar el informe"):
+            return
+        # Qué dosis recoge el informe: la suma total o un plan suelto.
+        scope, is_total, scope_detail = self._dose_scope()
+        scope_text = f"{self._mode_name()} · {scope}"
+        is_sum = self._combo_dose_view.currentData() in (None, "sum")
+
         # --- Archivo destino ---
         meta = self._patient_metadata or {}
         name = meta.get("patient_name") or "Paciente"
         nhc = meta.get("patient_id") or "NHC"
-        default_name = f"Suma_de_dosis_{name}_{nhc}.pdf".replace(" ", "_")
+        prefix = "Suma_de_dosis" if is_sum else f"Dosis_{self._dose_file_tag()}"
+        default_name = f"{prefix}_{name}_{nhc}.pdf".replace(" ", "_")
         path, _ = QFileDialog.getSaveFileName(
             self, "Guardar Informe QA", default_name, "PDF (*.pdf)"
         )
@@ -4768,6 +4970,10 @@ class MainWindow(QMainWindow):
         small_style = ParagraphStyle(
             "SmallText", parent=styles["BodyText"], fontSize=8, leading=10,
         )
+        scope_style = ParagraphStyle(
+            "DoseScope", parent=styles["BodyText"], fontSize=11, leading=14,
+            alignment=1, spaceBefore=0, spaceAfter=0,
+        )
 
         # --- Construcción del documento ---
         doc = SimpleDocTemplate(
@@ -4779,7 +4985,24 @@ class MainWindow(QMainWindow):
         page_w = A4[0] - 36 * mm  # ancho usable
 
         # ---- 1. Encabezado ----
-        story.append(Paragraph("Informe de Suma de Dosis", title_style))
+        story.append(Paragraph(
+            "Informe de Suma de Dosis" if is_sum
+            else "Informe de Dosis de un Solo Plan", title_style,
+        ))
+        scope_html = f"<b>Dosis evaluada: {scope_text}</b>"
+        if scope_detail:
+            scope_html += f"<br/>{scope_detail}"
+        scope_box = Table([[Paragraph(scope_html, scope_style)]], colWidths=[page_w])
+        scope_box.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1),
+             colors.HexColor("#e8eaf6" if is_total else "#ffe082")),
+            ("BOX", (0, 0), (-1, -1), 1,
+             colors.HexColor("#9aa4b8" if is_total else "#f57c00")),
+            ("TOPPADDING", (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+        ]))
+        story.append(scope_box)
+        story.append(Spacer(1, 4 * mm))
         now_str = datetime.now().strftime("%d/%m/%Y %H:%M")
         story.append(Paragraph(f"Fecha de generación: {now_str}", body_style))
 
@@ -4865,6 +5088,7 @@ class MainWindow(QMainWindow):
         mode_text = mode_labels.get(self._bio_mode, self._bio_mode)
         story.append(Paragraph("Tipo de Dosis Reportada", section_style))
         story.append(Paragraph(f"<b>Modo activo:</b> {mode_text}", body_style))
+        story.append(Paragraph(f"<b>Dosis evaluada:</b> {scope}", body_style))
 
         # ---- 4. Galería MPR ----
         story.append(Paragraph("Vistas T/C/S/", section_style))
@@ -4891,6 +5115,8 @@ class MainWindow(QMainWindow):
             scale_dvh = min(page_w / dw, 100 * mm / dh)
             dvh_block = [
                 Paragraph("Histograma Dosis-Volumen (DVH)", section_style),
+                Paragraph(f"<b>Dosis evaluada:</b> {scope_text}", small_style),
+                Spacer(1, 2 * mm),
                 Image(dvh_stream, width=dw * scale_dvh, height=dh * scale_dvh),
             ]
             story.append(KeepTogether(dvh_block))
@@ -4965,7 +5191,11 @@ class MainWindow(QMainWindow):
             return d
 
         if constraints:
-            cblock = [Paragraph("Evaluación de Restricciones", section_style)]
+            cblock = [
+                Paragraph("Evaluación de Restricciones", section_style),
+                Paragraph(f"<b>Dosis evaluada:</b> {scope_text}", small_style),
+                Spacer(1, 2 * mm),
+            ]
             header = ["#", "Estructura", "Vol. (cc)", "Métrica", "Límite", "Real", "Resultado"]
             if unc_on:
                 radius = unc_info.get("radius", 0.0)
@@ -5092,8 +5322,14 @@ class MainWindow(QMainWindow):
                 "No hay datos DVH disponibles. Carga dosis y estructuras primero."
             )
             return
+        if not self._require_current_dose("Exportar DVH", "exportar el DVH"):
+            return
+        # El nombre del plan dice qué dosis es: modo y suma total o plan suelto.
+        mode = self._mode_name()
+        scope, _, _ = self._dose_scope()
+        plan_text = f"{scope} - {'dosis ' if self._bio_mode == 'physical' else ''}{mode}"
 
-        default_name = "DVH_export.txt"
+        default_name = f"DVH_{self._dose_file_tag()}_{mode.replace('í', 'i')}.txt"
         path, _ = QFileDialog.getSaveFileName(
             self, "Exportar DVH a TXT", default_name, "Texto (*.txt)"
         )
@@ -5117,7 +5353,7 @@ class MainWindow(QMainWindow):
         lines = []
         lines.append(
             f"ID del paciente: {patient_id}"
-            f" | Nombre del plan: Suma Fisica"
+            f" | Nombre del plan: {plan_text}"
             f" | Resolución: {_f(res_cm)}(cm)"
             f" | Ancho del intervalo: {_f(ancho)}(cGy)"
             f" | Unidades de dosis: cGy"
