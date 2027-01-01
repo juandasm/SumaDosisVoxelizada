@@ -471,6 +471,117 @@ def _fill_polygon(slice_mask, rows, cols):
         slice_mask[rr, cc] = True
 
 
+# Tipo DICOM (RTROIInterpretedType) del contorno externo del paciente.
+ROI_TYPE_EXTERNAL = "EXTERNAL"
+
+# Dos contornos están en el mismo plano si distan menos de esto (en cortes).
+_SAME_PLANE_TOL = 0.05
+# Un contorno dentro de otro con menos de este grosor medio de pared (en
+# píxeles) es el mismo contorno repetido, no un agujero.
+_MIN_WALL_PX = 0.25
+
+
+def _roi_types(ds):
+    """{número de ROI: tipo} según la RTROIObservationsSequence del RTSTRUCT.
+
+    El tipo dice qué es cada estructura (EXTERNAL, ORGAN, PTV...). DICOM
+    permite dejarlo vacío, así que puede faltar.
+    """
+    types = {}
+    for obs in ds.get("RTROIObservationsSequence") or []:
+        number = obs.get("ReferencedROINumber")
+        kind = str(obs.get("RTROIInterpretedType") or "").strip().upper()
+        if number is None or not kind:
+            continue
+        number = int(number)
+        if types.get(number) != ROI_TYPE_EXTERNAL:
+            types[number] = kind
+    return types
+
+
+def _polygon_inside(inner, outer):
+    """True si el polígono `inner` está entero dentro de `outer` (par-impar).
+
+    Los vértices se acercan un 1 % a su centro para que un agujero que toca el
+    borde, o que comparte un tramo con él, también cuente como interior.
+    """
+    pts = inner + 0.01 * (inner.mean(axis=0) - inner)
+    x, y = pts[:, :1], pts[:, 1:]
+    x1, y1 = outer[:, 0], outer[:, 1]
+    x2, y2 = np.roll(x1, -1), np.roll(y1, -1)
+    crosses = (y1 > y) != (y2 > y)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        x_cut = x1 + (y - y1) * (x2 - x1) / (y2 - y1)
+    return bool(np.all(np.sum(crosses & (x < x_cut), axis=1) % 2 == 1))
+
+
+def _contour_trees(polygons):
+    """Agrupa los contornos de un mismo plano según cuál contiene a cuál.
+
+    Devuelve una lista de grupos; cada grupo es una lista de (polígono, nivel)
+    de fuera a dentro: nivel 0 es el contorno exterior, 1 un agujero, 2 una
+    isla dentro del agujero, etc. DICOM no aclara qué significa un contorno
+    suelto dentro de otro, pero es como la mayoría de los planificadores
+    escriben los agujeros. Los contornos que solo se solapan en parte no forman
+    agujero, y los repetidos se descartan.
+    """
+    n = len(polygons)
+    if n == 1:
+        return [[(polygons[0], 0)]]
+    steps = [np.roll(p, -1, axis=0) - p for p in polygons]
+    area = np.array([0.5 * abs(np.sum(p[:, 0] * d[:, 1] - p[:, 1] * d[:, 0]))
+                     for p, d in zip(polygons, steps)])
+    perimeter = np.array([np.sum(np.hypot(d[:, 0], d[:, 1])) for d in steps])
+    low = np.array([p.min(axis=0) for p in polygons])
+    high = np.array([p.max(axis=0) for p in polygons])
+    order = np.argsort(-area, kind="stable")      # de mayor a menor
+    level = [0] * n
+    root = list(range(n))
+    trees = {}
+    for pos, i in enumerate(order):
+        bigger = order[:pos]
+        candidates = bigger[
+            np.all(low[bigger] <= low[i] + 0.05, axis=1)
+            & np.all(high[bigger] >= high[i] - 0.05, axis=1)
+        ]
+        # El contenedor inmediato es el más pequeño de los que lo contienen.
+        for j in candidates[::-1]:
+            if _polygon_inside(polygons[i], polygons[j]):
+                level[i] = level[j] + 1
+                root[i] = root[j]
+                break
+        else:
+            j = None
+        if j is not None and area[j] - area[i] <= _MIN_WALL_PX * perimeter[j]:
+            level[i] = level[j]                   # es el mismo contorno, repetido
+            continue
+        if level[i] % 2 and area[i] < 0.5:
+            continue                              # agujero de menos de medio píxel
+        trees.setdefault(root[i], []).append((polygons[i], level[i]))
+    return [sorted(tree, key=lambda t: t[1]) for tree in trees.values()]
+
+
+def _fill_plane(slice_mask, polygons):
+    """Rellena en `slice_mask` los contornos de un plano, con sus agujeros.
+
+    `polygons` son arrays (n, 2) con columnas (columna, fila) en píxeles.
+    """
+    for tree in _contour_trees(polygons):
+        if len(tree) == 1:
+            polygon = tree[0][0]
+            _fill_polygon(slice_mask, polygon[:, 1], polygon[:, 0])
+            continue
+        region = np.zeros_like(slice_mask)
+        for polygon, level in tree:
+            part = np.zeros_like(slice_mask)
+            _fill_polygon(part, polygon[:, 1], polygon[:, 0])
+            if level % 2:
+                region &= ~part
+            else:
+                region |= part
+        slice_mask |= region
+
+
 class RTStructureSet:
     """Estructuras (ROIs) de un archivo RTSTRUCT, rasterizadas sobre el primario.
 
@@ -483,6 +594,7 @@ class RTStructureSet:
     def __init__(self, path, reference_volume, progress_cb=None):
         self.path = path
         self.names = []      # nombre legible de cada ROI
+        self.types = []      # tipo DICOM de cada ROI ("EXTERNAL", "ORGAN"... o "")
         self.colors = []     # lista [r, g, b] 0-255
         self._masks = []     # arrays bool 3D (nz, ny, nx)
         self._world_to_index = self._make_world_to_index(reference_volume.image)
@@ -495,6 +607,7 @@ class RTStructureSet:
             int(ss.ROINumber): str(ss.ROIName)
             for ss in ds.StructureSetROISequence
         }
+        types = _roi_types(ds)
         rc_by_roi = {}
         for rc in ds.ROIContourSequence:
             roi = int(rc.ReferencedROINumber)
@@ -517,6 +630,7 @@ class RTStructureSet:
             color, contours = rc_by_roi[roi]
             mask = self._rasterize(contours, reference_volume.shape)
             self.names.append(rois[roi])
+            self.types.append(types.get(roi, ""))
             self.colors.append(color)
             self._masks.append(mask)
 
@@ -528,6 +642,11 @@ class RTStructureSet:
     @property
     def count(self):
         return len(self.names)
+
+    @property
+    def external_indices(self):
+        """Índices de las estructuras marcadas como contorno externo del paciente."""
+        return [i for i, kind in enumerate(self.types) if kind == ROI_TYPE_EXTERNAL]
 
     def mask_2d(self, si, orientation, index):
         """Corte 2D bool de la estructura `si`, alineado con CTVolume.slice_2d."""
@@ -548,17 +667,31 @@ class RTStructureSet:
         return to_index
 
     def _rasterize(self, contours, shape):
-        """Construye la máscara 3D de una estructura a partir de sus contornos."""
+        """Construye la máscara 3D de una estructura a partir de sus contornos.
+
+        Dentro de un mismo plano se respetan los agujeros (`_fill_plane`). Los
+        contornos de planos distintos que caen en el mismo corte se unen.
+        """
         mask = np.zeros(shape, dtype=bool)
+        flat = []                                  # (z continua, polígono)
         for pts in contours:
             pts = np.asarray(pts, dtype=float)
             if pts.shape[0] < 3:
                 continue
             idx = self._world_to_index(pts)        # columnas (x, y, z)
-            k = int(round(float(np.mean(idx[:, 2]))))
-            if not (0 <= k < shape[0]):
-                continue
-            _fill_polygon(mask[k], idx[:, 1], idx[:, 0])
+            flat.append((float(np.mean(idx[:, 2])), idx[:, :2]))
+        flat.sort(key=lambda c: c[0])
+        planes = []                                # [z de cada contorno, polígonos]
+        for z, polygon in flat:
+            if planes and z - planes[-1][0][-1] <= _SAME_PLANE_TOL:
+                planes[-1][0].append(z)
+                planes[-1][1].append(polygon)
+            else:
+                planes.append(([z], [polygon]))
+        for zs, polygons in planes:
+            k = int(round(float(np.mean(zs))))
+            if 0 <= k < shape[0]:
+                _fill_plane(mask[k], polygons)
         return mask
 
 
@@ -823,6 +956,87 @@ def series_patient_id(folder, info):
 
 
 # ---------------------------------------------------------------------------
+# Tratamientos que no se pueden separar (esto sí impide registrar).
+# ---------------------------------------------------------------------------
+
+def same_folder(a, b):
+    """True si dos rutas llevan a la misma carpeta, aunque se escriban distinto."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return (os.path.normcase(os.path.realpath(a))
+                == os.path.normcase(os.path.realpath(b)))
+
+
+def _dose_identifiers(folder):
+    """[(archivo, UID del RTPLAN, UID del RTDOSE)] de los RTDOSE de una carpeta."""
+    out = []
+    for path in find_dose_files(folder):
+        try:
+            ds = pydicom.dcmread(path, force=True, stop_before_pixels=True)
+        except Exception:  # noqa: BLE001 - archivo no legible, se ignora
+            continue
+        plan = next(
+            (str(ref.get("ReferencedSOPInstanceUID", ""))
+             for ref in ds.get("ReferencedRTPlanSequence") or []), "")
+        out.append((os.path.basename(path), plan, str(ds.get("SOPInstanceUID", ""))))
+    return out
+
+
+def repeated_treatment_error(treatments):
+    """Por qué dos tratamientos no se pueden separar ("" si no hay problema).
+
+    `treatments` es una lista de (nombre, carpeta) con el CT primario en primer
+    lugar. Cada dosis se asigna a un tratamiento según la carpeta en la que
+    está, así que con la misma carpeta, o con el mismo plan copiado en dos, el
+    programa no sabría qué dosis mover con cada matriz y la suma saldría mal
+    con apariencia normal.
+    """
+    for i, (name_a, folder_a) in enumerate(treatments):
+        for name_b, folder_b in treatments[i + 1:]:
+            if not same_folder(folder_a, folder_b):
+                continue
+            if i == 0:
+                fix = (
+                    "• Si todos los planes están calculados sobre el mismo CT, marca "
+                    "«Modo un solo CT (Planes sobre la misma imagen)».\n"
+                    "• Si en esa carpeta hay dos tratamientos con CT distintos, separa "
+                    "los archivos de cada uno en su propia carpeta."
+                )
+            else:
+                fix = (
+                    "• Si son planes del mismo tratamiento anterior, deja un solo CT "
+                    "previo: el programa suma todos los planes de su carpeta.\n"
+                    "• Si son tratamientos distintos, separa los archivos de cada uno "
+                    "en su propia carpeta, con su CT."
+                )
+            return (
+                f"{name_a} y {name_b} apuntan a la misma carpeta:\n{folder_a}\n\n"
+                "Así no se puede saber qué dosis es de cada tratamiento, y no se ha "
+                f"registrado nada.\n\n{fix}"
+            )
+    seen = {}   # UID -> (tratamiento, archivo)
+    for name, folder in treatments:
+        own = {}
+        for file_name, plan_uid, dose_uid in _dose_identifiers(folder):
+            for uid in (plan_uid, dose_uid):
+                if uid:
+                    own.setdefault(uid, (name, file_name))
+        for uid, (_, file_name) in own.items():
+            if uid in seen:
+                other, other_file = seen[uid]
+                return (
+                    "La dosis de un mismo plan está en dos tratamientos:\n"
+                    f"• {other}: {other_file}\n• {name}: {file_name}\n\n"
+                    "Se sumaría dos veces y se movería con una matriz que no le "
+                    "corresponde, así que no se ha registrado nada.\n\n"
+                    "Deja en cada carpeta solo los archivos de su tratamiento."
+                )
+        seen.update(own)
+    return ""
+
+
+# ---------------------------------------------------------------------------
 # Comprobaciones de los datos antes de sumar (solo avisan, nunca bloquean).
 # ---------------------------------------------------------------------------
 
@@ -933,6 +1147,21 @@ def patient_id_warnings(sources):
     return [
         "Los datos cargados no tienen todos el mismo ID de paciente:\n    "
         + "\n    ".join(parts)
+    ]
+
+
+def external_contour_warnings(structures):
+    """Aviso si ninguna estructura está marcada como contorno externo.
+
+    `structures` es el `RTStructureSet` cargado (o None).
+    """
+    if structures is None or not structures.count or structures.external_indices:
+        return []
+    return [
+        "El RTSTRUCT no marca ninguna estructura como contorno externo del paciente "
+        "(tipo EXTERNAL), así que el programa no puede ponerlo el último en la lista "
+        "de prioridad. Comprueba que está por debajo de los órganos: si queda por "
+        "encima, su α/β y su TRF sustituyen a los de ellos."
     ]
 
 
@@ -1241,64 +1470,18 @@ def accumulate_physical_dose(plan_groups, reference_image):
     return {"sum": total, "by_role": by_role}
 
 
-def body_bounding_box(masks, mask_names, shape):
-    """Caja envolvente 3D del paciente para recortar cálculos de dosis.
-
-    Busca una máscara cuyo nombre contenga ``"external"``, ``"body"``,
-    ``"paciente"`` o ``"patient"`` (insensible a mayúsculas).  Si la encuentra,
-    devuelve los slices que encierran los voxels True de esa máscara.  Si no,
-    usa la unión de las bounding boxes de todas las máscaras disponibles.
-    Finalmente, si no hay ninguna máscara, devuelve el volumen completo.
-
-    Devuelve ``(slice_z, slice_y, slice_x)`` para indexar arrays NumPy.
-    """
-    body_patterns = ("external", "body", "paciente", "patient", "skin")
-
-    # 1. Buscar estructura corporal
-    if masks and mask_names:
-        for mask, name in zip(masks, mask_names):
-            if any(p in str(name).lower() for p in body_patterns):
-                arr = np.asarray(mask, dtype=bool)
-                if arr.any():
-                    zs, ys, xs = np.where(arr)
-                    return (
-                        slice(int(zs.min()), int(zs.max()) + 1),
-                        slice(int(ys.min()), int(ys.max()) + 1),
-                        slice(int(xs.min()), int(xs.max()) + 1),
-                    )
-
-    # 2. Unión de todas las estructuras
-    if masks:
-        z_min, y_min, x_min = shape[0], shape[1], shape[2]
-        z_max = y_max = x_max = 0
-        any_voxel = False
-        for mask in masks:
-            arr = np.asarray(mask, dtype=bool)
-            if not arr.any():
-                continue
-            zs, ys, xs = np.where(arr)
-            any_voxel = True
-            z_min = min(z_min, int(zs.min()))
-            z_max = max(z_max, int(zs.max()))
-            y_min = min(y_min, int(ys.min()))
-            y_max = max(y_max, int(ys.max()))
-            x_min = min(x_min, int(xs.min()))
-            x_max = max(x_max, int(xs.max()))
-        if any_voxel:
-            return (
-                slice(z_min, z_max + 1),
-                slice(y_min, y_max + 1),
-                slice(x_min, x_max + 1),
-            )
-
-    # 3. Sin máscaras: volumen completo
-    return (slice(0, shape[0]), slice(0, shape[1]), slice(0, shape[2]))
+def _eqd2_volume(bed, alpha_beta):
+    """EQD2 de un volumen completo, corte a corte para gastar menos memoria."""
+    out = np.empty(bed.shape, dtype=np.float32)
+    for k in range(bed.shape[0]):
+        out[k] = eqd2_from_bed(bed[k], alpha_beta[k])
+    return out
 
 
 def compute_biological_dose(plan_groups, reference_image, masks, alpha_betas, order,
                             background_ab=3.0, trfs=None, background_trf=1.0,
                             trfs_by_role=None, background_trf_by_role=None,
-                            progress_cb=None, mask_names=None):
+                            progress_cb=None):
     """Acumula dosis biológica equivalente (BED/EQD2) a nivel de vóxel.
 
     `plan_groups` es una lista de dicts: `matrix` (4x4 del plan hacia el
@@ -1316,7 +1499,8 @@ def compute_biological_dose(plan_groups, reference_image, masks, alpha_betas, or
          α/β original sin interpolar.
       4. Si el plan es secundario, la BED se penaliza multiplicando por la
          matriz TRF antes de acumular.
-      5. La EQD2 se optimiza con recorte por bounding box.
+      5. La EQD2 se obtiene de la BED total y de la de cada rol, en todo el
+         volumen: no depende de reconocer qué estructura es el cuerpo.
 
     Devuelve ``{'bed_total', 'eqd2_total', 'bed_by_role', 'eqd2_by_role', 'ab'}``.
     """
@@ -1383,18 +1567,11 @@ def compute_biological_dose(plan_groups, reference_image, masks, alpha_betas, or
             bed_by_role[role] = np.zeros(shape, dtype=np.float32)
         bed_by_role[role] += bed_plan
 
-    report(90.0, "Convirtiendo a EQD2 (con recorte por bounding box)...")
-    bbox = body_bounding_box(masks, mask_names or [], shape)
-    bed_crop = bed_total[bbox]
-    ab_crop = ab_prim[bbox]
-    eqd2_crop = eqd2_from_bed(bed_crop, ab_crop)
-    eqd2 = np.zeros(shape, dtype=np.float32)
-    eqd2[bbox] = eqd2_crop
-    eqd2_by_role = {}
-    for role, bed_arr in bed_by_role.items():
-        eqd2_role = np.zeros(shape, dtype=np.float32)
-        eqd2_role[bbox] = eqd2_from_bed(bed_arr[bbox], ab_crop)
-        eqd2_by_role[role] = eqd2_role
+    report(90.0, "Convirtiendo a EQD2...")
+    eqd2 = _eqd2_volume(bed_total, ab_prim)
+    eqd2_by_role = {
+        role: _eqd2_volume(bed_arr, ab_prim) for role, bed_arr in bed_by_role.items()
+    }
     report(100.0, "Listo.")
     return {
         "bed_total": bed_total,
@@ -1403,6 +1580,103 @@ def compute_biological_dose(plan_groups, reference_image, masks, alpha_betas, or
         "eqd2_by_role": eqd2_by_role,
         "ab": ab_prim,
     }
+
+
+def biological_parameters(plan_groups, alpha_betas, background_ab, trfs_by_role,
+                          background_trf_by_role, order):
+    """Todo lo que cambia la BED/EQD2, en un dict que se puede comparar.
+
+    El TRF del plan primario no entra porque está fijado a 1.
+    """
+    def number(v):
+        return round(float(v), 4)
+
+    return {
+        "plans": [
+            (str(g.get("uid", "")), g.get("role", "primaria"),
+             int(g.get("n") or 0), number(g.get("factor") or 1.0))
+            for g in plan_groups if g.get("images")
+        ],
+        "alpha_betas": [number(v) for v in alpha_betas],
+        "background_ab": number(background_ab),
+        "trfs": {role: [number(v) for v in values]
+                 for role, values in trfs_by_role.items() if role != "primaria"},
+        "background_trfs": {role: number(v)
+                            for role, v in background_trf_by_role.items()
+                            if role != "primaria"},
+        "order": [int(i) for i in order],
+    }
+
+
+def biological_changes(old, new, names):
+    """Lista legible de lo que ha cambiado entre dos `biological_parameters`.
+
+    `names` son los nombres de las estructuras. Lista vacía si nada cambia la
+    BED/EQD2.
+    """
+    changes = []
+
+    def name(i):
+        return names[i] if i < len(names) else f"estructura {i + 1}"
+
+    def compare(label, a, b, unit=""):
+        if a != b:
+            changes.append(f"{label} ({a:g} → {b:g}{unit})")
+
+    for i, (a, b) in enumerate(zip(old["alpha_betas"], new["alpha_betas"])):
+        compare(f"α/β de {name(i)}", a, b, " Gy")
+    compare("α/β de fondo", old["background_ab"], new["background_ab"], " Gy")
+    for role, values in new["trfs"].items():
+        before = old["trfs"].get(role, [1.0] * len(values))
+        for i, (a, b) in enumerate(zip(before, values)):
+            compare(f"TRF de {name(i)} en {role}", a, b)
+    for role, b in new["background_trfs"].items():
+        compare(f"TRF de fondo en {role}", old["background_trfs"].get(role, 1.0), b)
+    for (_, role, n_a, f_a), (_, _, n_b, f_b) in zip(old["plans"], new["plans"]):
+        compare(f"fracciones del {plan_label(role).lower()}"
+                if role == "primaria" else f"fracciones de {role}", n_a, n_b)
+        compare(f"escala de dosis de {role_label(role)}", f_a, f_b)
+    if old["order"] != new["order"]:
+        changes.append("orden de prioridad de las estructuras")
+    if not changes and old != new:
+        changes.append("datos de los planes o de las estructuras")
+    return changes
+
+
+def dose_scope(view, plans):
+    """Qué dosis se está evaluando: (texto, ¿es toda la acumulada?, detalle).
+
+    `view` es "sum" o el rol de un plan suelto. `plans` es una lista de (rol,
+    ¿entra?) con cada plan cargado, en el orden en que se quieren nombrar: en
+    BED y EQD2 no entran los que no tienen número de fracciones.
+    """
+    def text(role):
+        return "plan primario" if role == "primaria" else str(role)
+
+    def the(role):
+        return "el plan primario" if role == "primaria" else str(role)
+
+    counted = {}        # rol -> [¿entra?, ...] de sus planes
+    for role, enters in plans:
+        counted.setdefault(role, []).append(bool(enters))
+    inside = [r for r, flags in counted.items() if any(flags)]
+    left_out = [the(r) if not any(flags) else f"parte de {the(r)}".replace("de el", "del")
+                for r, flags in counted.items() if not all(flags)]
+    note = f"No incluye {', '.join(left_out)} (sin número de fracciones)." if left_out else ""
+    if view in (None, "sum"):
+        names = " + ".join(text(r) for r in inside)
+        if left_out:
+            return f"Suma incompleta ({names or 'ningún plan'})", False, note
+        if len(inside) == 1:
+            return f"Suma total (solo hay {names})", True, ""
+        return f"Suma total ({names})", True, ""
+    others = [the(r) for r in counted if r != view]
+    if not others and not left_out:
+        return f"{text(view)[0].upper()}{text(view)[1:]} (único plan cargado)", True, ""
+    detail = f"No es la dosis acumulada: falta {', '.join(others)}." if others else ""
+    if not all(counted.get(view, [True])):
+        detail = f"{detail} A este plan le faltan dosis sin número de fracciones.".strip()
+    return f"Solo {text(view)}", False, detail
 
 
 def _jet_colormap(n=256):
@@ -1941,13 +2215,12 @@ class _StructureEvaluator:
     """
 
     def __init__(self, mask, reference_image, samplers, mode, spacing_mm,
-                 ab_values=None, trf_values_by_role=None, inside_bbox=None):
+                 ab_values=None, trf_values_by_role=None):
         mask = np.asarray(mask, dtype=bool)
         self._crop, self._local = _crop_reference(reference_image, mask)
         self._mode = mode
         self._ab = ab_values
         self._trf = trf_values_by_role or {}
-        self._inside_bbox = inside_bbox
         self.volume_cc = structure_volume_cc(mask, spacing_mm)
         self.voxel_count = int(self._local.sum())
         self._fixed = np.zeros(self.voxel_count, dtype=np.float32)
@@ -1990,10 +2263,7 @@ class _StructureEvaluator:
             phys = sampler.sample(self._crop, self._local, shift)
             total += self._contribution(sampler, phys)
         if self._mode == "eqd2":
-            eqd2 = eqd2_from_bed(total, self._ab)
-            if self._inside_bbox is not None:
-                eqd2 = np.where(self._inside_bbox, eqd2, 0.0)
-            total = eqd2
+            total = eqd2_from_bed(total, self._ab)
         dvh = structure_dvh_from_values(total, self.volume_cc)
         self._cache[key] = dvh
         self.evaluations += 1
@@ -2104,8 +2374,7 @@ def _role_trf_matrix(masks, role, trfs_by_role, background_trf_by_role, order, s
 def registration_uncertainty(plan_groups, reference_image, masks, constraints,
                              mode="physical", radius_mm=5.0, alpha_betas=None,
                              order=None, background_ab=3.0, trfs_by_role=None,
-                             background_trf_by_role=None, mask_names=None,
-                             progress_cb=None):
+                             background_trf_by_role=None, progress_cb=None):
     """Peor caso de cada restricción con un error de registro de hasta `radius_mm`.
 
     `plan_groups` tiene el mismo formato que en `compute_biological_dose`. Los
@@ -2153,7 +2422,6 @@ def registration_uncertainty(plan_groups, reference_image, masks, constraints,
     spacing = reference_image.GetSpacing()
 
     ab_full = None
-    bbox = None
     trf_full_by_role = {}
     if mode != "physical":
         abs_list = list(alpha_betas or [])
@@ -2164,8 +2432,6 @@ def registration_uncertainty(plan_groups, reference_image, masks, constraints,
                                    background_trf_by_role, order, shape)
             for role in roles
         }
-        if mode == "eqd2":
-            bbox = body_bounding_box(masks, mask_names or [], shape)
 
     evaluators = {}
     results = []
@@ -2187,17 +2453,9 @@ def registration_uncertainty(plan_groups, reference_image, masks, constraints,
                 role: (trf[mask] if trf is not None else None)
                 for role, trf in trf_full_by_role.items()
             }
-            inside = None
-            if bbox is not None:
-                zz, yy, xx = np.nonzero(mask)
-                inside = (
-                    (zz >= bbox[0].start) & (zz < bbox[0].stop)
-                    & (yy >= bbox[1].start) & (yy < bbox[1].stop)
-                    & (xx >= bbox[2].start) & (xx < bbox[2].stop)
-                )
             evaluator = _StructureEvaluator(
                 mask, reference_image, samplers, mode, spacing,
-                ab_values=ab_values, trf_values_by_role=trf_values, inside_bbox=inside,
+                ab_values=ab_values, trf_values_by_role=trf_values,
             )
             evaluators[struct_idx] = evaluator
 
